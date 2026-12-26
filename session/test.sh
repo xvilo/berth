@@ -47,6 +47,7 @@ S
 echo "claude $*" >>"$FAKE/calls"
 case "$1" in
     auth) [ -e "$CLAUDE_SECURESTORAGE_CONFIG_DIR/.credentials.json" ] ;;
+    doctor) cat "$FAKE/doctor" 2>/dev/null ;;
     plugin) [ "$3" != bad ] || { echo Installing; echo "✘ no such plugin"; exit 1; } ;;
     remote-control)
         pwd -P >"$FAKE/cwd"
@@ -383,6 +384,34 @@ check "a token isn't" not grep -rq s3cret "$dir/log" "$dir/home"
 check "and the session has its other skills" test "$(linked)" = "cost mine"
 no_more
 kill $service
+
+setup settings
+login
+settings="$dir/home/.claude/settings.json"
+with_settings() {
+    rm -f "$dir/run/state"
+    launch="exec" run BERTH_CLAUDE_SETTINGS="$1" "$here/berth-session" run >"$dir/log" 2>&1 &
+    session=$!
+    eventually state_is connected
+}
+settings_are() { [ "$(jq -cS . "$settings")" = "$1" ]; }
+with_settings '{"attribution":{"commit":"","pr":""},"permissions":{"allow":["A"]}}'
+check "a session gets the Claude settings" settings_are '{"attribution":{"commit":"","pr":""},"permissions":{"allow":["A"]}}'
+check "and says nothing when they are fine" not grep -q "accept a setting" "$dir/log"
+no_more
+echo '{"attribution":{"commit":"x","sessionUrl":true},"enabledPlugins":{"p@m":true},"permissions":{"allow":["B"]}}' >"$settings"
+printf 'Fine\n- no\n\nInvalid settings\n- model: Expected string\n- model: Expected string\n\nOther\n- no\n' >"$dir/doctor"
+with_settings '{"attribution":{"commit":""},"permissions":{"allow":["A"]}}'
+check "a restart keeps what else is in the file" settings_are \
+    '{"attribution":{"commit":"","sessionUrl":true},"enabledPlugins":{"p@m":true},"permissions":{"allow":["B","A"]}}'
+check "what Claude Code doesn't accept is in the log, once" test "$(grep "accept a setting" "$dir/log")" = \
+    "berth: Claude Code doesn't accept a setting: model: Expected string"
+no_more
+echo '{broken' >"$settings"
+with_settings '{"model":"opus"}'
+check "a file that can't be read is left alone" test "$(cat "$settings")" = '{broken'
+check "and the log says that" grep -q "leaving out session.claudeSettings" "$dir/log"
+no_more
 
 # Containers are lines "port protocol" in $FAKE/containers, and $FAKE/events is
 # where Docker says that something changed.

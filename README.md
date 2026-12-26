@@ -263,6 +263,35 @@ repository can't be reached, the session uses the skills of last time. A skill
 goes before one of the same name in the session's repository, as with all
 personal skills.
 
+## Claude Code's settings
+
+`session.claudeSettings` takes any of Claude Code's
+[settings](https://code.claude.com/docs/en/settings-reference), as in
+`~/.claude/settings.json`. This leaves Claude out of commits and pull requests:
+
+```yaml
+session:
+  claudeSettings:
+    attribution:
+      commit: "" # no Co-Authored-By
+      pr: "" # no "Generated with Claude Code"
+      sessionUrl: false # no link to the session
+```
+
+- Every start of a pod adds them to the user settings in the session's volume.
+  What else is in that file stays, but a setting changed there goes back to the
+  one here. Lists add up.
+- They are user settings, so the repository's own `.claude/settings.json` goes
+  before them. Its `CLAUDE.md` can also still ask for an attribution.
+- Claude Code skips the whole file, with all other settings in it, if a value is
+  of the wrong kind. The session still starts, and its log says which value.
+- `session.permissionMode` goes before `permissions.defaultMode`.
+- **No secrets.** They would be readable in a ConfigMap and in the session's
+  StatefulSet. Use `envFromSecrets` instead of `env` for those.
+
+Sessions that already run keep the settings they started with. An image of your
+own needs a `berth-session` base image from the same version as berth, or later.
+
 ## Rules per repository
 
 ```yaml
@@ -275,10 +304,12 @@ rules:
     docker: true
     resources: { limits: { memory: 16Gi } }
     skills: { repos: [{ repo: my-org/skills }] }
+    claudeSettings: { model: opus }
 ```
 
-All rules that match apply, in order. Skills and environment variables add to
-what is there; the rest replaces it. An image of your own should be built
+All rules that match apply, in order. Skills, environment variables and Claude
+Code's settings add to what is there; the rest replaces it. In `claudeSettings`,
+`null` takes a setting of all sessions away. An image of your own should be built
 `FROM ghcr.io/xvilo/berth-session`. That image has [mise](https://mise.jdx.dev)
 for languages and tools, which it installs into the session's volume.
 [`values.yaml`](deploy/helm/berth/values.yaml) has everything else.

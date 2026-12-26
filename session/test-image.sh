@@ -40,9 +40,10 @@ docker run --rm --entrypoint bash "$image" -ec "
 step "a new volume gets Claude Code"
 skills='{"text": [], "plugins": [{"marketplace": "anthropics/skills", "install": ["document-skills"]}], "repos": [
     {"url": "https://github.com/anthropics/skills.git", "ref": null, "path": null, "skills": ["pdf"], "tokenFile": null}]}'
+settings='{"attribution": {"commit": "Made-By: berth", "pr": ""}, "permissions": {"allow": ["Bash(ls) x"]}}'
 docker run -d --name $name -v $name:/home/agent --tmpfs /login:mode=0777 \
     -e BERTH_REPO=octocat/Hello-World -e BERTH_PERMISSION_MODE=default -e GH_TOKEN=unused \
-    -e CLAUDE_SECURESTORAGE_CONFIG_DIR=/login -e BERTH_SKILLS="$skills" "$image" >/dev/null
+    -e CLAUDE_SECURESTORAGE_CONFIG_DIR=/login -e BERTH_SKILLS="$skills" -e BERTH_CLAUDE_SETTINGS="$settings" "$image" >/dev/null
 started 1
 version=$(inside 'claude --version' | cut -d' ' -f1)
 echo "$version"
@@ -52,6 +53,16 @@ step "and its skills"
 plugins=$(inside 'claude plugin list')
 grep -q document-skills@ <<<"$plugins" || fail "no plugin: $plugins"
 inside '[ -s ~/.claude/skills/pdf/SKILL.md ]' || fail "no skill"
+
+step "and its settings"
+docker logs $name 2>&1 | grep "accept a setting: .*Bash(ls) x" >/dev/null || fail "didn't say which one is wrong"
+# Keeps what Claude Code sends, and never answers.
+asked=$(inside 'socat -u TCP-LISTEN:8099,bind=127.0.0.1,reuseaddr,fork OPEN:/tmp/asked,creat,append &
+    cd ~/src/Hello-World
+    ANTHROPIC_API_KEY=none ANTHROPIC_BASE_URL=http://127.0.0.1:8099 timeout 20 claude -p hi </dev/null >/dev/null 2>&1
+    kill %1; cat /tmp/asked')
+grep -q "Made-By: berth" <<<"$asked" || fail "Claude Code doesn't use them"
+if grep -Eq "Co-Authored-By: Claude|Generated with" <<<"$asked"; then fail "there is still an attribution"; fi
 
 step "a restart keeps it"
 docker restart -t 5 $name >/dev/null

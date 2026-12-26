@@ -54,6 +54,15 @@ session:
     limits:
       memory: 8Gi
 
+  # Claude Code's own settings for all sessions, as in ~/.claude/settings.json:
+  # https://code.claude.com/docs/en/settings-reference. A rule can add more for
+  # some repositories. Put no secrets in here.
+  claudeSettings: {}
+  # attribution: # leaves Claude out of commits and pull requests
+  #   commit: ""
+  #   pr: ""
+  #   sessionUrl: false
+
   # Skills for all sessions, besides those in the repository itself. Use any of
   # the three, or none. A rule can add more for some repositories.
   skills:
@@ -107,6 +116,7 @@ rules: []
 #   envFromSecrets: [my-org-env]
 #   resources: { limits: { memory: 16Gi } }
 #   skills: { repos: [{ repo: my-org/skills }] } # besides those of all sessions
+#   claudeSettings: { model: opus } # on top of those of all sessions
 
 # The volume with the Claude login, shared by all sessions. It needs
 # ReadWriteMany unless all sessions run on one node.

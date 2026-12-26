@@ -99,6 +99,9 @@ session:
   skills: {{ toJson . }}
   {{- end }}
   {{- end }}
+  {{- with .claudeSettings }}
+  claudeSettings: {{ toJson . }}
+  {{- end }}
   {{- if include "berth.usesDocker" $ }}
   {{- with .docker }}
   docker:

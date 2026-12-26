@@ -66,6 +66,13 @@ pub fn stateful_set(
     if !spec.skills.is_empty() {
         add_skills(&mut pod, &spec.skills);
     }
+    if !spec.claude_settings.is_empty() {
+        let settings = json!(spec.claude_settings).to_string();
+        for container in &mut pod.containers {
+            let env = container.env.get_or_insert_default();
+            env.push(literal("BERTH_CLAUDE_SETTINGS", &settings));
+        }
+    }
     if spec.docker().is_some() {
         annotations.insert(DOCKER.to_owned(), "true".to_owned());
         use_docker(&mut pod, id);
@@ -729,6 +736,22 @@ session:
         let mounts = container(&set).volume_mounts.unwrap();
         let mount = mounts.iter().find(|m| m.name == "skills-1").unwrap();
         assert_eq!(format!("{}/token", mount.mount_path), token);
+    }
+
+    #[test]
+    fn the_pod_learns_the_claude_settings() {
+        let with = |settings: &str| {
+            let repo: Repo = "octo/harbor".parse().unwrap();
+            let yaml = format!("{CONFIG}  claudeSettings: {settings}\n");
+            let spec = Config::parse(&yaml).unwrap().session_for(&repo);
+            stateful_set("octo-harbor-1234abcd", &repo, None, None, &spec)
+        };
+        assert_eq!(with("{}"), build(None));
+        let set = with("{ attribution: { commit: 'for $(HOME)', pr: '' } }");
+        assert_eq!(
+            env(&set, "BERTH_CLAUDE_SETTINGS").as_deref(),
+            Some(r#"{"attribution":{"commit":"for $$(HOME)","pr":""}}"#)
+        );
     }
 
     #[test]

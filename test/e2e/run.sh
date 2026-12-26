@@ -93,6 +93,7 @@ session:
   skills:
     repos: [{ repo: anthropics/skills, skills: [pdf], tokenSecret: { name: missing, key: token } }]
     text: { cost: "\$(HOME) costs \$\$5" }
+  claudeSettings: { attribution: { commit: "\$(HOME)", pr: "" } }
   docker:
     image: { repository: berth-docker, tag: e2e }
     storageSize: 5Gi
@@ -126,6 +127,9 @@ step "skills are there, and one without its token does no harm"
 in_pod 'grep -qxF "\$(HOME) costs \$\$5" ~/.claude/skills/cost/SKILL.md' || fail "not as it was written"
 in_pod '! [ -e ~/.claude/skills/pdf ]' || fail "got it without a token"
 k logs "$id-0" | grep -q "token for .* isn't there" || fail "didn't say so"
+
+step "Claude Code's settings are there"
+in_pod 'jq -r .attribution.commit ~/.claude/settings.json | grep -qxF "\$(HOME)"' || fail "not as they were written"
 
 step "the pod has no way into the cluster"
 in_pod '! [ -e /var/run/secrets/kubernetes.io ]' || fail "has a service account token"
