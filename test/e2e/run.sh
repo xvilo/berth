@@ -67,6 +67,12 @@ docker build -q -t berth-docker:e2e -f session/engine.Dockerfile session &
 engine_image=$!
 kind get clusters 2>/dev/null | grep -qx $cluster && kind delete cluster --name $cluster
 kind create cluster --name $cluster --wait 90s
+# kind covers some files in /sys. Linux then allows no new /sys in a user
+# namespace, and the engine's pod needs one. Nodes that aren't containers
+# themselves have nothing to uncover.
+on_node bash -c 'while read -r _ _ _ _ at _; do
+    case $at in (/sys/* | /proc/*) [ -d "$at" ] || { echo "uncovering $at"; umount "$at"; } ;; esac
+done < <(tac /proc/self/mountinfo)'
 wait $session_image
 wait $engine_image
 kind load docker-image --name $cluster berth:e2e berth-session:e2e berth-docker:e2e
