@@ -116,6 +116,35 @@ adopt_account() {
         else .oauthAccount = $account end'
 }
 
+# Adds to Claude Code's user settings. The file may have more in it, from Claude
+# Code or whoever uses the session, and that stays. Lists add up.
+add_settings() {
+    local settings="$HOME/.claude/settings.json"
+    mkdir -p "$HOME/.claude"
+    [ -s "$settings" ] || echo '{}' >"$settings"
+    if ! jq -e --argjson new "$BERTH_CLAUDE_SETTINGS" '
+        def add($new):
+            if type == "object" and ($new | type) == "object" then
+                reduce ($new | keys[]) as $key (.; .[$key] |= add($new[$key]))
+            elif type == "array" and ($new | type) == "array" then . + ($new - .)
+            else $new end;
+        if type == "object" then add($new) else error("not an object") end' \
+        "$settings" >"$settings.new"; then
+        rm -f "$settings.new"
+        say "can't read $settings, leaving out session.claudeSettings"
+        return
+    fi
+    mv "$settings.new" "$settings"
+}
+
+# A wrong value makes Claude Code skip the whole file. Nobody would see that.
+check_settings() {
+    local line
+    while IFS= read -r line; do
+        say "Claude Code doesn't accept a setting: ${line#- }"
+    done < <(timeout 30 claude doctor </dev/null 2>/dev/null | sed -n '/^Invalid settings/,/^$/s/^- /&/p' | sort -u)
+}
+
 skills_dir="$HOME/.claude/skills"
 skills_store="$HOME/.berth/skills"
 
@@ -314,6 +343,12 @@ run() {
     clone
     install_claude
     answer_prompts
+    if [ -n "${BERTH_CLAUDE_SETTINGS:-}" ]; then
+        add_settings
+        check_settings &
+        wait $! || true
+        unset BERTH_CLAUDE_SETTINGS
+    fi
     if [ -n "${BERTH_SKILLS:-}" ]; then
         # In the background, or a stop would have to wait for it.
         { add_skills || say "could not add all skills"; } &

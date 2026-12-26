@@ -33,9 +33,10 @@ phone ─ claude.ai ─ your Claude Code
 1. Log git in to the repository's host (`gh auth setup-git`, or a credential helper for other hosts and token files), set git name and email, clone if there is no checkout yet
 2. Install Claude Code into the home volume if it's missing or doesn't run, such as after a move to a node with another architecture; it updates itself there
 3. Merge `hasCompletedOnboarding`, `remoteDialogSeen` and `projects[<dir>].hasTrustDialogAccepted` into `~/.claude.json`, so nothing prompts
-4. Get the skills from `BERTH_SKILLS`, if there are any
-5. Wait until the shared login is valid
-6. Loop `claude remote-control --name <repo> --spawn worktree --permission-mode <mode>`; the pod is ready once it reports connected
+4. Add `BERTH_CLAUDE_SETTINGS` to `~/.claude/settings.json`, if there are any
+5. Get the skills from `BERTH_SKILLS`, if there are any
+6. Wait until the shared login is valid
+7. Loop `claude remote-control --name <repo> --spawn worktree --permission-mode <mode>`; the pod is ready once it reports connected
 
 **Config** (Helm values → config file): allowed repos (globs, empty = none), max sessions (5), image, volume size, resources, permission mode (`default`). Per-repo rules can override image, env, `envFrom` secrets, resources and token secret. The last one matters because a fine-grained token covers one owner, so `acme-labs` needs its own.
 
@@ -113,6 +114,21 @@ rights on ConfigMaps and no way out to other git hosts.
   Secret is optional for the pod: Kubernetes would otherwise not start it.
 - **A failure is only logged.** Skills are extra, and GitHub being down
   shouldn't keep a session from starting.
+
+## Claude Code's settings
+
+`session.claudeSettings` and `claudeSettings` in rules reach the pod as
+`BERTH_CLAUDE_SETTINGS`, in JSON, and `berth-session` merges them into the user
+settings.
+
+- **Not checked by berth**, which would have to follow Claude Code's schema.
+  Claude Code skips a file with a wrong value, and nobody is at a terminal to
+  see that, so `berth-session` logs what `claude doctor` has against it.
+- **Not `claude remote-control --settings`.** That goes before the repository's
+  own settings, isn't there for a `claude` that somebody runs in the pod, and
+  changes other defaults of sessions started from a claude.ai project.
+- **Nothing is ever taken out of the file.** The values of a session don't change
+  after its start, and a new one has a new volume.
 
 ## Docker
 

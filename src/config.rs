@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use k8s_openapi::api::core::v1::ResourceRequirements;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::session::{GITHUB, Repo, host_name};
 
@@ -25,6 +26,8 @@ pub enum ConfigError {
     NoDocker,
     #[error("skills: {0}")]
     Skills(String),
+    #[error("claudeSettings are longer than {} KiB together", LONGEST_TEXT / 1024)]
+    LongSettings,
     #[error("githubApp needs a clientId, and an apiUrl that starts with https:// or http://")]
     GitHubApp,
 }
@@ -93,6 +96,9 @@ pub struct SessionSpec {
     pub docker: Option<Docker>,
     #[serde(default)]
     pub skills: Skills,
+    /// What goes into Claude Code's own user settings.
+    #[serde(default)]
+    pub claude_settings: Map<String, Value>,
 }
 
 impl SessionSpec {
@@ -255,12 +261,18 @@ struct Rule {
     docker: Option<bool>,
     #[serde(default)]
     skills: Skills,
+    #[serde(default)]
+    claude_settings: Map<String, Value>,
 }
 
 impl Config {
     pub fn parse(yaml: &str) -> Result<Self, ConfigError> {
-        let file: ConfigFile = serde_yaml_ng::from_str(yaml)?;
-        check_env(&file.session.env)?;
+        let mut file: ConfigFile = serde_yaml_ng::from_str(yaml)?;
+        check_env(file.session.env.keys())?;
+        check_settings(&file)?;
+        // Only for the nulls, which Claude Code doesn't accept.
+        let settings = std::mem::take(&mut file.session.claude_settings);
+        merge(&mut file.session.claude_settings, &settings);
         let git_hosts = check_hosts(file.git_hosts)?;
         check_skills(&file.session.skills, &git_hosts)?;
         check_github(&file.session, &git_hosts)?;
@@ -268,7 +280,7 @@ impl Config {
             .rules
             .into_iter()
             .map(|rule| {
-                check_env(&rule.env)?;
+                check_env(rule.env.keys())?;
                 check_skills(&rule.skills, &git_hosts)?;
                 if rule.docker == Some(true) && file.session.docker.is_none() {
                     return Err(ConfigError::NoDocker);
@@ -352,7 +364,36 @@ impl Rule {
         spec.env.extend(self.env.clone());
         spec.env_from_secrets.extend(self.env_from_secrets.clone());
         spec.skills.extend(self.skills.clone());
+        merge(&mut spec.claude_settings, &self.claude_settings);
         spec
+    }
+}
+
+/// Puts settings on top of others the way Claude Code does: objects and lists
+/// add up, the rest is replaced. A null takes a setting away.
+fn merge(settings: &mut Map<String, Value>, more: &Map<String, Value>) {
+    for (key, new) in more {
+        match (settings.get_mut(key), new) {
+            (_, Value::Null) => {
+                settings.remove(key);
+            }
+            (Some(Value::Object(old)), Value::Object(new)) => merge(old, new),
+            (Some(Value::Array(old)), Value::Array(new)) => {
+                for item in new {
+                    if !old.contains(item) {
+                        old.push(item.clone());
+                    }
+                }
+            }
+            (_, Value::Object(new)) => {
+                let mut object = Map::new();
+                merge(&mut object, new);
+                settings.insert(key.clone(), Value::Object(object));
+            }
+            _ => {
+                settings.insert(key.clone(), new.clone());
+            }
+        }
     }
 }
 
@@ -518,7 +559,34 @@ fn check_skills(skills: &Skills, hosts: &GitHosts) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn check_env(env: &BTreeMap<String, String>) -> Result<(), ConfigError> {
+/// What the settings mean is up to Claude Code, which tells the session.
+fn check_settings(file: &ConfigFile) -> Result<(), ConfigError> {
+    let rules = file.rules.iter().map(|rule| &rule.claude_settings);
+    let mut length = 0;
+    for settings in rules.chain([&file.session.claude_settings]) {
+        if let Some(Value::Object(env)) = settings.get("env") {
+            check_env(env.keys())?;
+            // In session.env those of berth win, but not from the ones in here.
+            let hosts = [
+                "GH_HOST",
+                "GH_ENTERPRISE_TOKEN",
+                "GITLAB_HOST",
+                "GITLAB_TOKEN",
+            ];
+            if let Some(name) = hosts.iter().find(|name| env.contains_key(**name)) {
+                return Err(ConfigError::ReservedEnv((*name).to_owned()));
+            }
+        }
+        length += Value::Object(settings.clone()).to_string().len();
+    }
+    // They share one environment variable.
+    if length > LONGEST_TEXT {
+        return Err(ConfigError::LongSettings);
+    }
+    Ok(())
+}
+
+fn check_env<'a>(mut names: impl Iterator<Item = &'a String>) -> Result<(), ConfigError> {
     let reserved = |name: &&String| {
         name.starts_with("BERTH_")
             || matches!(
@@ -526,7 +594,7 @@ fn check_env(env: &BTreeMap<String, String>) -> Result<(), ConfigError> {
                 "HOME" | "GH_TOKEN" | "CLAUDE_SECURESTORAGE_CONFIG_DIR"
             )
     };
-    match env.keys().find(reserved) {
+    match names.find(reserved) {
         Some(name) => Err(ConfigError::ReservedEnv(name.clone())),
         None => Ok(()),
     }
@@ -985,6 +1053,62 @@ rules:
                 format!("{SESSION}rules: [{{ repos: [a/b], skills: {{ {skills} }} }}]\n"),
             ] {
                 assert!(Config::parse(&yaml).is_err(), "{skills:.80}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_adds_claude_settings() {
+        let config = config(
+            "  claudeSettings:
+    model: opus
+    theme: null
+    attribution: { commit: '', pr: '', sessionUrl: false }
+    permissions: { allow: [WebSearch], deny: [Read(.env)] }
+rules:
+  - repos: [octo/a]
+    claudeSettings:
+      model: null
+      attribution: { pr: By a robot, commit: null }
+      permissions: { deny: [WebFetch, Read(.env)], ask: null }
+      sandbox: { enabled: true, network: null }
+",
+        );
+        let settings = |name| Value::Object(config.session_for(&repo(name)).claude_settings);
+        assert_eq!(
+            settings("octo/b"),
+            serde_json::json!({
+                "model": "opus",
+                "attribution": { "commit": "", "pr": "", "sessionUrl": false },
+                "permissions": { "allow": ["WebSearch"], "deny": ["Read(.env)"] },
+            })
+        );
+        assert_eq!(
+            settings("octo/a"),
+            serde_json::json!({
+                "attribution": { "pr": "By a robot", "sessionUrl": false },
+                "permissions": { "allow": ["WebSearch"], "deny": ["Read(.env)", "WebFetch"] },
+                "sandbox": { "enabled": true },
+            })
+        );
+    }
+
+    #[test]
+    fn mistakes_in_claude_settings_are_errors_at_start() {
+        let long = format!("{{ a: {} }}", "x".repeat(LONGEST_TEXT));
+        for settings in [
+            "[]",
+            "attribution",
+            "{ env: { GH_TOKEN: x } }",
+            "{ env: { BERTH_REPO: x } }",
+            "{ env: { GITLAB_TOKEN: x } }",
+            &long,
+        ] {
+            for yaml in [
+                format!("{SESSION}  claudeSettings: {settings}\n"),
+                format!("{SESSION}rules: [{{ repos: [a/b], claudeSettings: {settings} }}]\n"),
+            ] {
+                assert!(Config::parse(&yaml).is_err(), "{settings:.80}");
             }
         }
     }

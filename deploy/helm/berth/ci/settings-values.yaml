@@ -1,0 +1,16 @@
+auth:
+  existingSecret: berth-auth
+allowedRepos: [my-user/*]
+session:
+  github:
+    existingSecret: github
+  claudeSettings:
+    attribution:
+      commit: ""
+      pr: "For <you> & $(HOME), {{ \"as is\" }}"
+      sessionUrl: false
+    cleanupPeriodDays: 1000000
+    permissions: { deny: [Read(.env)] }
+rules:
+  - repos: [my-user/app]
+    claudeSettings: { model: null, attribution: { sessionUrl: true } }

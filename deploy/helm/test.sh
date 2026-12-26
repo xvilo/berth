@@ -109,6 +109,13 @@ check "values from before skills still work" render -f ci/test-values.yaml --set
 check_json "skills take no more rights in the cluster" "$skills$off" \
     'map(select(.kind == "Role").rules) | length == 2 and .[0] == .[1]'
 
+settings=$(render_json -f ci/settings-values.yaml) || exit
+says "no Claude settings unless asked, which an older berth wouldn't know" "$off" null .session.claudeSettings
+check "Claude settings arrive as they were written" test "$(jq -sr "$config" <<<"$settings" | yq -o json .session.claudeSettings)" = \
+    "$(yq -o json .session.claudeSettings ci/settings-values.yaml)"
+says "a rule can add some" "$settings" true '.rules[0].claudeSettings.attribution.sessionUrl'
+check "values from before Claude settings still work" render -f ci/test-values.yaml --set session.claudeSettings=null
+
 hosts=$(render_json -f ci/hosts-values.yaml) || exit
 says "no other hosts unless asked, which an older berth wouldn't know" "$off" null .gitHosts
 says "GitLab reaches berth's config" "$hosts" gitlab '.gitHosts["gitlab.com"].type'
