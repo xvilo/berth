@@ -15,6 +15,7 @@ again=
 
 # A client may be done sending long before its answer is ready, and a pool can
 # open many connections at once. Socat's own defaults are too low for either.
+# Without nodelay below, small messages each wait for tens of milliseconds.
 relay() { exec socat -t 3600 "$1,fork,backlog=1024" "$2" 3<&-; }
 
 case "$side" in
@@ -41,7 +42,7 @@ published() {
 forward() {
     local port=$1 socket="$dir/port-$1.sock"
     if [ "$side" = engine ]; then
-        relay "UNIX-LISTEN:$socket,unlink-early,mode=666" "TCP:127.0.0.1:$port" &
+        relay "UNIX-LISTEN:$socket,unlink-early,mode=666" "TCP:127.0.0.1:$port,nodelay" &
         forwards[$port]=$!
     else
         # Until the socket is there a connection would be taken and dropped,
@@ -50,7 +51,7 @@ forward() {
             again=0.2
             return
         fi
-        relay "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr" "UNIX-CONNECT:$socket" 2>/dev/null &
+        relay "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,nodelay" "UNIX-CONNECT:$socket" 2>/dev/null &
         forwards[$port]=$!
     fi
     # By then it is clear whether it could listen.
@@ -60,7 +61,7 @@ forward() {
 # What localhost is to some clients. Not every pod has IPv6. Only after the
 # other one works, or half of a port that something else uses would be taken.
 forward6() {
-    relay "TCP6-LISTEN:$1,bind=[::1],ipv6only=1,reuseaddr" "UNIX-CONNECT:$dir/port-$1.sock" 2>/dev/null &
+    relay "TCP6-LISTEN:$1,bind=[::1],ipv6only=1,reuseaddr,nodelay" "UNIX-CONNECT:$dir/port-$1.sock" 2>/dev/null &
     forwards6[$1]=$!
     # An event can come before the other one has failed.
     again=${again:-$retry}

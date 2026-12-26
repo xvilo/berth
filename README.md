@@ -174,9 +174,10 @@ start.
 It needs Kubernetes 1.33, containerd 2.0, runc 1.2 and Linux 6.3 or later, and a
 `session.volume.storageClass` that isn't NFS. Most nodes need no setup, but some
 distributions, such as Talos, limit user namespaces until you raise
-`user.max_user_namespaces`. A namespace that enforces the `baseline` or
-`restricted` Pod Security Standard refuses it. When the engine doesn't start,
-`session_status` says why, or which `kubectl` command does.
+`user.max_user_namespaces`, and kind needs what
+[`test/e2e/run.sh`](test/e2e/run.sh) does to its node. A namespace that enforces
+the `baseline` or `restricted` Pod Security Standard refuses it. When the engine
+doesn't start, `session_status` says why, or which `kubectl` command does.
 
 If you upgrade berth from 0.2.0 with `helm upgrade --reuse-values`, use
 `--reset-then-reuse-values` instead, or the new settings are missing.
@@ -190,6 +191,12 @@ If you upgrade berth from 0.2.0 with `helm upgrade --reuse-values`, use
   containers together. Those on one container, such as `docker run -m 1g`, are
   accepted but do nothing. If they use too much memory together, the engine and
   all its containers are stopped, and `session_status` says so.
+- **Disk:** if images, containers and volumes together go over
+  `session.docker.storageSize`, Kubernetes replaces the engine with an empty one.
+  `docker system prune` makes room.
+- **Ulimits:** a container can't have higher ones than the engine's pod. One that
+  asks for more doesn't start, such as with the `memlock: -1` in compose files for
+  Elasticsearch.
 - **Room:** the engine has to fit on the node its session is on. If it doesn't,
   it waits until there is room.
 - **Files of a container's own user**, such as a database's in `./data`, hold up

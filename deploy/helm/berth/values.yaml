@@ -64,7 +64,7 @@ session:
       tag: "" # the chart's appVersion
       pullPolicy: IfNotPresent
     # The most that images, containers and Docker's own volumes may take on the
-    # node's disk.
+    # node's disk. Over it, Kubernetes replaces the engine with an empty one.
     storageSize: 20Gi
     # For the engine and all its containers together.
     resources:
