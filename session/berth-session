@@ -67,27 +67,58 @@ wait_for_login() {
     until claude auth status >/dev/null 2>&1; do sleep "$retry"; done
 }
 
+# Prints what is new in Claude Code's output. It draws its whole status again
+# every second, starting with the codes that move the cursor up and clear.
+show() {
+    local line key before=$'\n' now=$'\n'
+    local redraw=$'\e\\[[0-9]+A\e\\[J' codes=$'\e(\\[[0-9;?]*[A-Za-z]|\\][^\a\e]*(\a|\e\\\\))'
+    while IFS= read -r line; do
+        # The first link is to the environment, which has every session of
+        # this checkout; later ones are to single sessions.
+        if [ ! -f "$run_dir/link" ] && [[ $line =~ https://claude\.ai/code[^[:space:][:cntrl:]]* ]]; then
+            echo "${BASH_REMATCH[0]}" >"$run_dir/link"
+            set_state connected
+        fi
+        if [[ $line =~ $redraw ]]; then
+            before=$now
+            now=$'\n'
+        fi
+        while [[ $line =~ $codes ]]; do line=${line/"${BASH_REMATCH[0]}"/}; done
+        [[ $line == *[![:space:]]* ]] || continue
+        # Without the spinner in front, which turns while it connects.
+        key=${line#·*· }
+        now+=$key$'\n'
+        [[ $before == *$'\n'"$key"$'\n'* ]] || printf '%s\n' "$line"
+    done
+}
+
 serve() {
-    local title=$name line
+    local title=$name
     [ -n "${BERTH_BRANCH:-}" ] && title="$name ($BERTH_BRANCH)"
     cd "$checkout"
     rm -f "$run_dir/link"
-    claude remote-control --name "$title" --spawn worktree \
-        --permission-mode "$BERTH_PERMISSION_MODE" </dev/null 2>&1 |
-        while IFS= read -r line; do
-            printf '%s\n' "$line"
-            # The first link is to the environment, which has every session of
-            # this checkout; later ones are to single sessions.
-            if [ ! -f "$run_dir/link" ] && [[ $line =~ https://claude\.ai/code[^[:space:][:cntrl:]]* ]]; then
-                echo "${BASH_REMATCH[0]}" >"$run_dir/link"
-                set_state connected
-            fi
-        done || true
+    # shellcheck disable=SC2016
+    bash -c 'echo $$ >"$0"; exec claude "$@"' "$run_dir/pid" \
+        remote-control --name "$title" --spawn worktree \
+        --permission-mode "$BERTH_PERMISSION_MODE" </dev/null 2>&1 | show &
+    wait $! || true
+    rm -f "$run_dir/pid"
+}
+
+# Remote Control needs about a second to tell claude.ai that it goes offline.
+# Without that, the app keeps showing the session as connected.
+stop() {
+    if [ -f "$run_dir/pid" ]; then
+        kill "$(cat "$run_dir/pid")" 2>/dev/null || true
+        wait
+    fi
+    exit 0
 }
 
 run() {
-    trap 'trap - TERM; kill 0; exit 0' TERM INT
     mkdir -p "$run_dir"
+    rm -f "$run_dir/pid"
+    trap stop TERM INT
     set_state starting
 
     gh auth setup-git --hostname github.com
@@ -104,8 +135,7 @@ run() {
         wait_for_login
         set_state starting
         adopt_account
-        serve &
-        wait $!
+        serve
         set_state starting
         say "remote control stopped, starting it again in ${retry}s"
         sleep "$retry" &
