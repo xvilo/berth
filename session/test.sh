@@ -49,10 +49,19 @@ case "$1" in
     auth) [ -e "$CLAUDE_SECURESTORAGE_CONFIG_DIR/.credentials.json" ] ;;
     remote-control)
         pwd -P >"$FAKE/cwd"
-        echo "Code anywhere with the Claude mobile app or https://claude.ai/code?environment=env_1"
-        echo "Connected · https://claude.ai/code/session_abc123?from=cli"
-        while [ ! -e "$FAKE/crash" ]; do sleep 0.1; done
+        trap 'sleep 0.3; echo "Environment preserved."; echo "signed off" >>"$FAKE/calls"; exit 0' TERM
+        # The way the real one draws its status, once a second.
+        up=""
+        while [ ! -e "$FAKE/crash" ]; do
+            printf '%b·✔︎· %s · harbor\n    Capacity: 1/32\n' "$up" "$(cat "$FAKE/status" 2>/dev/null || echo Connected)"
+            printf '\nContinue in the Claude mobile app or https://claude.ai/code?environment=env_1\n'
+            printf '    \033]8;;https://claude.ai/code/session_abc123?from=cli\aharbor\033]8;;\a\n'
+            up='\033[5A\033[J'
+            echo draw >>"$FAKE/draws"
+            sleep 0.1
+        done
         rm "$FAKE/crash"
+        echo "Error: lost the connection"
         exit 1
         ;;
 esac
@@ -60,8 +69,9 @@ S
     chmod +x "$dir"/bin/*
 }
 
+# With launch=exec, a job is berth-session itself, so signals reach it.
 run() {
-    env -i PATH="$dir/home/.local/bin:$dir/bin:$here:$clean_path" HOME="$dir/home" FAKE="$dir" GH_TOKEN=t \
+    ${launch:-} env -i PATH="$dir/home/.local/bin:$dir/bin:$here:$clean_path" HOME="$dir/home" FAKE="$dir" GH_TOKEN=t \
         CLAUDE_SECURESTORAGE_CONFIG_DIR="$dir/login" BERTH_RUN_DIR="$dir/run" \
         BERTH_CLONE_URL="$dir/origin.git" BERTH_REPO=octo/harbor BERTH_RETRY_SECONDS=0.2 \
         BERTH_PERMISSION_MODE=default BERTH_GIT_USER_NAME=Ada BERTH_GIT_USER_EMAIL=ada@example.test \
@@ -83,7 +93,7 @@ setup first
 repo="$dir/home/src/harbor"
 check "status before start says starting" state_is starting
 check "there is nothing to lose before there is a checkout" clean
-session run >"$dir/log" 2>&1 &
+launch="exec" session run >"$dir/log" 2>&1 &
 check "waits for a login" eventually state_is waiting_for_login
 check "is not ready without a login" not session ready
 check "says how to log in" grep -q "claude auth login" "$dir/log"
@@ -103,6 +113,21 @@ check "trust and consent are answered" jq -e --arg d "$repo" \
 check "takes the account over from the shared login" \
     test "$(account)" = '{"accountUuid":"acc-1","organizationUuid":"org-1"}'
 check "keeps tokens out of .claude.json" not grep -q s3cret "$dir/home/.claude.json"
+
+drawn() { [ "$(wc -l <"$dir/draws")" -ge "$1" ]; }
+logged() { [ "$(grep -c -- "$1" "$dir/log")" = "$2" ]; }
+draw_more() { eventually drawn $(($(wc -l <"$dir/draws") + 5)); }
+draw_more
+check "logs a status that stays the same once" logged "Connected · harbor" 1
+check "logs a repeated link once" logged "environment=env_1" 1
+check "logs no terminal codes" not grep -q $'[\033\a]' "$dir/log"
+check "logs what a terminal link says" grep -q "^    harbor$" "$dir/log"
+echo Reconnecting >"$dir/status"
+check "logs a new status" eventually logged "Reconnecting · harbor" 1
+echo Connected >"$dir/status"
+check "logs a status that comes back" eventually logged "Connected · harbor" 2
+draw_more
+check "logs only the line that changed" logged "Capacity: 1/32" 1
 
 check "a fresh clone has nothing unsaved" clean
 touch "$repo/new"
@@ -125,13 +150,16 @@ check "sees a stash" unsaved_has "stash"
 
 touch "$dir/crash"
 check "restarts remote control when it exits" eventually bash -c "[ \$(grep -c remote-control '$dir/calls') -ge 2 ]"
+check "logs why it stopped" grep -q "Error: lost the connection" "$dir/log"
 check "connects again" eventually state_is connected
 kill %1 2>/dev/null
 check "stops when asked to" eventually bash -c "! kill -0 $! 2>/dev/null"
+check "lets Remote Control sign off before it stops" grep -q "signed off" "$dir/calls"
+check "logs that it signed off" grep -q "Environment preserved" "$dir/log"
 
 echo '{"kept":1,"oauthAccount":{"accountUuid":"acc-1","organizationUuid":"org-1","displayName":"S"}}' >"$dir/home/.claude.json"
 echo changed >"$repo/local"
-session run >"$dir/log2" 2>&1 &
+launch="exec" session run >"$dir/log2" 2>&1 &
 check "starts again on an existing checkout" eventually grep -q "claude.ai/code" "$dir/log2"
 check "keeps local changes" test "$(cat "$repo/local")" = changed
 check "keeps the rest of .claude.json" jq -e '.kept == 1 and .remoteDialogSeen' "$dir/home/.claude.json"
@@ -140,18 +168,25 @@ kill %2 2>/dev/null
 
 setup branch
 login
-run BERTH_BRANCH=dev "$here/berth-session" run >"$dir/log" 2>&1 &
+launch="exec" run BERTH_BRANCH=dev "$here/berth-session" run >"$dir/log" 2>&1 &
 check "connects on a branch" eventually state_is connected
 check "checks out the branch" test "$(git -C "$dir/home/src/harbor" branch --show-current)" = dev
 check "names the session after the branch" grep -q -- "--name harbor (dev) --spawn" "$dir/calls"
 kill %3 2>/dev/null
 
+setup waiting
+launch="exec" session run >"$dir/log" 2>&1 &
+waiting=$!
+check "waits for a login again" eventually state_is waiting_for_login
+kill $waiting
+check "stops while it waits for a login" eventually bash -c "! kill -0 $waiting 2>/dev/null"
+
 setup newbranch
 login
-run BERTH_BRANCH=feat/new "$here/berth-session" run >"$dir/log" 2>&1 &
+launch="exec" run BERTH_BRANCH=feat/new "$here/berth-session" run >"$dir/log" 2>&1 &
 check "connects on a branch that doesn't exist yet" eventually state_is connected
 check "makes the branch" test "$(git -C "$dir/home/src/harbor" branch --show-current)" = feat/new
-kill %4 2>/dev/null
+kill $! 2>/dev/null
 
 setup app
 login
@@ -164,7 +199,8 @@ cat >"$dir/bin/gh" <<'S'
 echo "gh $*" >>"$FAKE/calls"
 echo "token ${GH_TOKEN:-none}"
 S
-in_app "$here/berth-session" run >"$dir/log" 2>&1 &
+launch="exec" in_app "$here/berth-session" run >"$dir/log" 2>&1 &
+app=$!
 check "connects with a token file" eventually state_is connected
 check "git logs in with the token file" git_uses ghs_first
 check "git logs in as GitHub wants for an App" grep -qx "username=x-access-token" <(git_login github.com)
@@ -178,7 +214,7 @@ check "the token is not kept in git's config or the log" not grep -rq ghs_ "$dir
 rm "$dir/token"
 check "gh fails without the token file" not in_app "$here/gh" pr list
 check "gh keeps a fixed token" test "$(run BERTH_GH="$dir/bin/gh" "$here/gh" pr list)" = "token t"
-kill %5 2>/dev/null
+kill $app 2>/dev/null
 
 setup unreachable
 rm -rf "$dir/origin.git"
@@ -218,10 +254,10 @@ installs() { grep -c install.sh "$dir/calls"; }
 setup moved
 login
 installs_claude
-session run >"$dir/log" 2>&1 &
+launch="exec" session run >"$dir/log" 2>&1 &
 check "installs Claude Code when there is none" eventually state_is connected
 stop
-session run >"$dir/log2" 2>&1 &
+launch="exec" session run >"$dir/log2" 2>&1 &
 check "starts again with the same Claude Code" eventually grep -q "claude.ai/code" "$dir/log2"
 check "installs it only once" test "$(installs)" = 1
 stop
@@ -233,7 +269,7 @@ foreign_claude
 touch "$dir/offline"
 check "ends with an error when a Claude Code that can't run can't be replaced" fails
 rm "$dir/offline"
-session run >"$dir/log3" 2>&1 &
+launch="exec" session run >"$dir/log3" 2>&1 &
 check "replaces it on the next start" eventually grep -q "claude.ai/code" "$dir/log3"
 check "keeps the checkout" test "$(cat "$repo/local")" = changed
 check "keeps the transcripts" test "$(cat "$dir/home/.claude/projects/transcript")" = said
