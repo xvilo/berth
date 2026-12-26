@@ -172,8 +172,9 @@ on localhost. A session that was already running gets it after a stop and a new
 start.
 
 It needs Kubernetes 1.33, containerd 2.0, runc 1.2 and Linux 6.3 or later, and a
-`session.volume.storageClass` that isn't NFS. Nothing has to be set up on the
-nodes. A namespace that enforces the `baseline` or `restricted` Pod Security
+`session.volume.storageClass` that isn't NFS. Most nodes need no
+setup, but some distributions, such as Talos, limit user namespaces until you raise
+`user.max_user_namespaces`. A namespace that enforces the `baseline` or `restricted` Pod Security
 Standard refuses it. When the engine doesn't start, `session_status` says why,
 or which `kubectl` command does.
 

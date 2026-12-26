@@ -13,6 +13,9 @@ finish() {
     if [ $code -ne 0 ]; then
         kubectl -n berth get pods,statefulsets,pvc || true
         kubectl -n berth logs deploy/berth --tail 30 || true
+        local engines="-l app.kubernetes.io/name=berth-docker"
+        kubectl -n berth describe pods $engines | tail -n 40 || true
+        kubectl -n berth logs $engines --tail 40 || true
     fi
     [ -n "${KEEP:-}" ] || kind delete cluster --name $cluster
     rm -rf "$work"

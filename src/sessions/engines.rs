@@ -54,6 +54,12 @@ impl Sessions {
         let mut docker = describe(pod.as_ref());
         if docker.state == DockerState::Starting && docker.message.is_none() {
             docker.message = match &engine {
+                None if set.meta().deletion_timestamp.is_some() => None,
+                None if self.docker_for(set).is_none() => Some(
+                    "there is no engine, and berth's settings no longer have one. Stop this \
+                     session and start it again to go on without Docker"
+                        .to_owned(),
+                ),
                 None => Some(
                     "there is no engine at the moment. berth tries to start one every minute, \
                      and its log says so if that fails"
@@ -104,12 +110,8 @@ impl Sessions {
             let id = set.name_any();
             let name = engine_name(&id);
             let Some(engine) = engines.iter().find(|engine| engine.name_any() == name) else {
-                let repo = set.annotations().get(REPO).map_or("", String::as_str);
-                let Ok(repo) = repo.parse::<Repo>() else {
-                    continue;
-                };
-                if let Some(docker) = &self.config.session_for(&repo).docker {
-                    self.start_engine(set, docker).await;
+                if let Some(docker) = self.docker_for(set) {
+                    self.start_engine(set, &docker).await;
                 }
                 continue;
             };
@@ -128,6 +130,12 @@ impl Sessions {
         }
         Ok(())
     }
+
+    /// The settings for a new engine, if berth still has any.
+    fn docker_for(&self, set: &StatefulSet) -> Option<config::Docker> {
+        let repo: Repo = set.annotations().get(REPO)?.parse().ok()?;
+        self.config.session_for(&repo).docker
+    }
 }
 
 fn has_docker(set: &StatefulSet) -> bool {
@@ -145,8 +153,11 @@ fn has_run(pod: Option<&Pod>) -> bool {
         .and_then(|pod| pod.status.as_ref())
         .and_then(|status| status.container_statuses.as_ref());
     statuses.into_iter().flatten().any(|container| {
-        let state = container.state.as_ref();
-        state.is_some_and(|state| state.running.is_some()) || container.last_state.is_some()
+        // Kubernetes sends an empty lastState when there was none.
+        [&container.state, &container.last_state]
+            .into_iter()
+            .flatten()
+            .any(|state| state.running.is_some() || state.terminated.is_some())
     })
 }
 

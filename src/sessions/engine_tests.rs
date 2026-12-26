@@ -6,20 +6,26 @@ use crate::session::engine_name;
 
 const REFUSAL: &str = "berth: this pod has no user namespace of its own";
 
+const RULES: &str = "
+  docker: { image: engine:1, storageSize: 20Gi }
+rules: [{ repos: [octo/harbor, octo/ship], docker: true }]
+";
+
 fn sessions(fake: &Fake) -> Sessions {
-    let config = Config::parse(
+    sessions_with(fake, RULES)
+}
+
+fn sessions_with(fake: &Fake, rules: &str) -> Sessions {
+    let config = Config::parse(&format!(
         "
 allowedRepos: ['octo/*']
 maxSessions: 2
 session:
   image: session:1
   loginClaim: berth-login
-  githubTokenSecret: { name: github, key: token }
-  volumeSize: 20Gi
-  docker: { image: engine:1, storageSize: 20Gi }
-rules: [{ repos: [octo/harbor, octo/ship], docker: true }]
-",
-    )
+  githubTokenSecret: {{ name: github, key: token }}
+  volumeSize: 20Gi{rules}"
+    ))
     .unwrap();
     Sessions::new(config, fake.client(), "berth", Arc::new(fake.clone())).unwrap()
 }
@@ -39,7 +45,7 @@ fn waiting(reason: &str) -> Value {
         "phase": "Pending",
         "containerStatuses": [{
             "name": "docker", "ready": false, "restartCount": 0, "image": "", "imageID": "",
-            "state": { "waiting": { "reason": reason } },
+            "state": { "waiting": { "reason": reason } }, "lastState": {},
         }],
     })
 }
@@ -159,6 +165,27 @@ async fn status_says_where_to_look_when_the_engine_does_not_come() {
     fake.drop_set(&engine);
     let missing = docker().await.message.unwrap();
     assert!(missing.contains("no engine"), "{missing}");
+}
+
+#[tokio::test]
+async fn status_does_not_promise_an_engine_that_will_not_come() {
+    let fake = Fake::default();
+    let id = start(&sessions(&fake), "octo/harbor").await;
+    fake.drop_set(&engine_name(&id));
+
+    // berth was started again, with settings that have no Docker any more.
+    let without = sessions_with(&fake, "");
+    without.check_engines().await.unwrap();
+    assert!(fake.set(&engine_name(&id)).is_none());
+    let docker = without.status(&id).await.unwrap().docker.unwrap();
+    let message = docker.message.unwrap();
+    assert!(message.contains("no longer"), "{message}");
+
+    let mut set = fake.set(&id).unwrap();
+    set["metadata"]["deletionTimestamp"] = "2026-01-01T00:00:00Z".into();
+    fake.put_set(&id, set);
+    let stopping = sessions(&fake).status(&id).await.unwrap();
+    assert_eq!(stopping.docker.unwrap().message, None);
 }
 
 #[tokio::test]
