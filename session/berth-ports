@@ -54,8 +54,9 @@ forward() {
         relay "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,nodelay" "UNIX-CONNECT:$socket" 2>/dev/null &
         forwards[$port]=$!
     fi
-    # By then it is clear whether it could listen.
-    again=${again:-$retry}
+    # By then it is clear whether it could listen. The other half of localhost
+    # waits for that, so only a port that is in use can take longer.
+    if [ -n "${busy[$port]:-}" ]; then again=${again:-$retry}; elif [ "$again" != 0.05 ]; then again=0.2; fi
 }
 
 # What localhost is to some clients. Not every pod has IPv6. Only after the

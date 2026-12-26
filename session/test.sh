@@ -340,7 +340,14 @@ check "and comes back with the next one" eventually says "UNIX-CONNECT:$dir/d/po
 kill $ports
 check "the engine's ports stop when asked to" eventually ended $ports
 check "and leave no socket" test ! -e "$dir/d/port-$port.sock"
-kill $service
+socat "UNIX-LISTEN:$dir/d/port-$((port + 1)).sock,fork" SYSTEM:"echo hello" 2>/dev/null &
+other_service=$!
+echo "$((port + 1)) tcp" >"$dir/containers"
+launch="exec" docker_dir BERTH_RETRY_SECONDS=60 "$here/berth-ports" session >"$dir/log" 2>&1 &
+ports=$!
+has_ipv6() { [ -e /proc/net/if_inet6 ] && grep -q ' lo$' /proc/net/if_inet6; }
+if has_ipv6; then check "all of localhost answers without waiting for a retry" eventually says "TCP6:[::1]:$((port + 1))" hello; fi
+kill $ports $service $other_service
 
 setup ports
 fakes_docker
@@ -356,7 +363,6 @@ check "a port isn't there before its socket" not listens $port
 socat "UNIX-LISTEN:$socket,fork" SYSTEM:"echo hello" 2>/dev/null &
 service=$!
 check "a port answers on localhost" eventually says "TCP:127.0.0.1:$port" hello
-has_ipv6() { [ -e /proc/net/if_inet6 ] && grep -q ' lo$' /proc/net/if_inet6; }
 if has_ipv6; then check "and on its IPv6 address" eventually says "TCP6:[::1]:$port" hello; fi
 for question in ps inspect; do
     touch "$dir/hiccup-$question"
