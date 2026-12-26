@@ -13,6 +13,9 @@ finish() {
     if [ $code -ne 0 ]; then
         kubectl -n berth get pods,statefulsets,pvc || true
         kubectl -n berth logs deploy/berth --tail 30 || true
+        local engines="-l app.kubernetes.io/name=berth-docker"
+        kubectl -n berth describe pods $engines | tail -n 40 || true
+        kubectl -n berth logs $engines --tail 40 || true
     fi
     [ -n "${KEEP:-}" ] || kind delete cluster --name $cluster
     rm -rf "$work"
@@ -59,10 +62,20 @@ in_pod() { k exec "$id-0" -- bash -c "$1"; }
 step "cluster and images"
 docker image inspect berth:e2e >/dev/null || fail "build berth:e2e first"
 docker build -q -t berth-session:e2e -f test/e2e/Dockerfile . &
+session_image=$!
+docker build -q -t berth-docker:e2e -f session/engine.Dockerfile session &
+engine_image=$!
 kind get clusters 2>/dev/null | grep -qx $cluster && kind delete cluster --name $cluster
 kind create cluster --name $cluster --wait 90s
-wait $!
-kind load docker-image --name $cluster berth:e2e berth-session:e2e
+# kind covers some files in /sys. Linux then allows no new /sys in a user
+# namespace, and the engine's pod needs one. Nodes that aren't containers
+# themselves have nothing to uncover.
+on_node bash -c 'while read -r _ _ _ _ at _; do
+    case $at in (/sys/* | /proc/*) [ -d "$at" ] || { echo "uncovering $at"; umount "$at"; } ;; esac
+done < <(tac /proc/self/mountinfo)'
+wait $session_image
+wait $engine_image
+kind load docker-image --name $cluster berth:e2e berth-session:e2e berth-docker:e2e
 
 step "install"
 kubectl create namespace berth
@@ -77,6 +90,10 @@ session:
   github: { existingSecret: github }
   volume: { size: 100Mi }
   resources: { requests: { memory: 32Mi } }
+  docker:
+    image: { repository: berth-docker, tag: e2e }
+    storageSize: 5Gi
+rules: [{ repos: [me/docker], docker: true }]
 login: { accessMode: ReadWriteOnce, size: 10Mi }
 metrics: { enabled: true }
 V
@@ -127,12 +144,72 @@ eventually state_is connected
 stops "{\"id\":\"$id\"}" || fail "refused a clean session"
 eventually gone statefulset "$id"
 
+step "a session without Docker has no engine"
+[ -z "$(k get statefulsets -l app.kubernetes.io/name=berth-docker -o name)" ] || fail "there is an engine"
+eventually gone pvc "home-$id-0"
+
+step "a session with Docker gets an engine of its own"
+id=$(call start_session '{"repo":"me/docker"}' | jq -r .structuredContent.id)
+engine=docker--${id##*-}
+docker_state() { call session_status "{\"id\":\"$id\"}" | jq -r .structuredContent.docker.state; }
+docker_is() { [ "$(docker_state)" = "$1" ]; }
+tries=180 eventually docker_is ready
+eventually state_is connected
+[ "$(call list_sessions '{}' | jq '.structuredContent.sessions | length')" = 1 ] || fail "the engine counts as a session"
+k exec "$engine-0" -- sh -c '! grep -Eq "^ *0 +0 " /proc/self/uid_map' || fail "the engine is root on the node"
+
+step "containers share the session's files"
+in_pod 'cd ~/src/docker && echo in >one && docker run --rm -v "$PWD:/app" alpine:3 sh -c "cat /app/one; echo out >/app/two"' |
+    grep -qx in || fail "the container didn't see the file"
+in_pod '[ "$(cat ~/src/docker/two)" = out ]' || fail "the session didn't see the file"
+code=0
+in_pod 'docker run --rm alpine:3 sh -c "exit 7"' || code=$?
+[ $code = 7 ] || fail "exit code $code"
+
+step "published ports answer on localhost, until the container is gone"
+in_pod 'docker run -d --name web -p 8088:80 nginx:alpine' >/dev/null
+eventually in_pod 'curl -fsS http://localhost:8088 | grep -q nginx'
+in_pod 'docker rm -f web' >/dev/null
+eventually in_pod '! curl -s http://localhost:8088'
+
+step "build and compose"
+in_pod 'mkdir ~/build && cd ~/build && printf "FROM alpine:3\nRUN echo built >/file\n" >Dockerfile
+    docker build -q -t built . && [ "$(docker run --rm built cat /file)" = built ]' || fail "build"
+in_pod 'mkdir ~/compose && cd ~/compose && cat >compose.yaml <<C
+services:
+  web: { image: "nginx:alpine" }
+  test:
+    image: "alpine:3"
+    depends_on: [web]
+    command: sh -c "for i in 1 2 3 4 5 6 7 8 9; do wget -T 2 -qO- http://web && exit 0; sleep 1; done; exit 1"
+C
+    docker compose up --exit-code-from test && docker compose down' || fail "compose"
+
+step "containers have no way into the cluster either"
+in_container() { in_pod "docker run --rm alpine:3 $1"; }
+if in_container "nc -w 3 -z 10.96.0.1 443"; then fail "reaches the Kubernetes API"; fi
+if in_container "nc -w 3 -z ${berth/:/ }"; then fail "reaches berth"; fi
+in_container "nc -w 10 -z github.com 443" || fail "can't reach GitHub"
+
+step "Docker comes back after either pod restarts"
+k delete pod "$id-0" --wait
+eventually state_is connected
+in_pod 'docker run --rm alpine:3 true' || fail "not after the session's"
+k delete pod "$engine-0" --wait
+tries=120 eventually in_pod 'docker run --rm alpine:3 true'
+
+step "stop removes the engine too"
+stops "{\"id\":\"$id\",\"discard_work\":true}" || fail "didn't stop"
+eventually gone statefulset "$engine"
+eventually gone pod "$engine-0"
+eventually gone pvc "home-$id-0"
+
 step "the statistics say what happened"
 eventually metric_is 'berth_sessions{state="connected"}' 0
 metric_is 'berth_session_starts_total{outcome="not_allowed"}' 1 || fail "missed the refused start"
-metric_is 'berth_session_starts_total{outcome="started"}' 2 || fail "missed a start"
+metric_is 'berth_session_starts_total{outcome="started"}' 3 || fail "missed a start"
 metric_is 'berth_session_stops_total{outcome="unsaved_work"}' 1 || fail "missed the refused stop"
-metric_is 'berth_session_stops_total{outcome="discarded"}' 1 || fail "missed the forced stop"
+metric_is 'berth_session_stops_total{outcome="discarded"}' 2 || fail "missed the forced stop"
 metric_is 'berth_session_stops_total{outcome="stopped"}' 1 || fail "missed the clean stop"
 eventually gone pvc "home-$id-0"
 

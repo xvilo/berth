@@ -66,6 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::select! {
         result = server => result?,
         never = sessions.keep_tokens_fresh() => match never {},
+        never = sessions.keep_engines() => match never {},
     }
     Ok(())
 }

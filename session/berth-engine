@@ -1,0 +1,70 @@
+#!/bin/bash
+# berth-engine run          the main process of a session's Docker engine pod
+# berth-engine ready        succeeds while Docker answers
+# berth-engine rootlesskit  what RootlessKit would answer, see run
+set -euo pipefail
+
+dir=${BERTH_DOCKER_DIR:-/home/agent/.berth/docker}
+
+# The pod may do anything within its user namespace. A runtime that doesn't
+# know those ignores the setting, and then "anything" would be on the node.
+own_user_namespace() {
+    awk '$2 == 0 { shared = 1 } END { exit shared || !NR }' "${BERTH_UID_MAP:-/proc/self/uid_map}"
+}
+
+run() {
+    if ! own_user_namespace; then
+        echo "berth: this pod has no user namespace of its own, so Docker would be root on the node. Not starting it." >&2
+        echo "berth: hostUsers: false needs Kubernetes 1.33, containerd 2.0 and Linux 6.3, or later." >&2
+        exit 1
+    fi
+
+    # The session is user 1000. Both pods see this directory, nobody else does.
+    mkdir -p "$dir"
+    chown 1000:1000 "$(dirname "$dir")" "$dir"
+    chmod 700 "$dir"
+    rm -f "$dir"/*.sock
+    mount --make-rshared /
+
+    # Keeps Docker from loading AppArmor profiles, which only the node may.
+    export container=docker
+
+    # The pod may not divide its own cgroup. Docker does without in rootless
+    # mode: limits on one container don't work, that of the pod does.
+    # In that mode it asks RootlessKit once whether that publishes ports. There
+    # is none here and Docker can do it by itself, so the answer is no.
+    export ROOTLESSKIT_STATE_DIR=/run/rootlesskit XDG_RUNTIME_DIR=/run/xdg
+    mkdir -p "$ROOTLESSKIT_STATE_DIR" "$XDG_RUNTIME_DIR"
+    socat "UNIX-LISTEN:$ROOTLESSKIT_STATE_DIR/api.sock,fork,unlink-early" "EXEC:$0 rootlesskit" &
+    until [ -S "$ROOTLESSKIT_STATE_DIR/api.sock" ]; do sleep 0.1; done
+
+    berth-ports engine &
+
+    # Pod networks often have smaller packets than Docker's default, and larger
+    # ones can get lost without a trace.
+    local mtu=1500
+    [ ! -r /sys/class/net/eth0/mtu ] || mtu=$(</sys/class/net/eth0/mtu)
+    exec docker-init -- dockerd --rootless --group=1000 \
+        --data-root=/var/lib/docker --exec-root=/var/run/docker --pidfile=/var/run/docker.pid \
+        --host=unix:///var/run/docker.sock --host="unix://$dir/docker.sock" \
+        --mtu="$mtu" --default-network-opt="bridge=com.docker.network.driver.mtu=$mtu"
+}
+
+# "docker version" asks too, and needs the networkDriver to be there.
+rootlesskit() {
+    local line body
+    while IFS= read -r line; do [ "${#line}" -gt 1 ] || break; done
+    body='{"apiVersion":"1.1.1","version":"0","stateDir":"/run/rootlesskit","childPID":1,"networkDriver":{"driver":"none"}}'
+    printf 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' \
+        "${#body}" "$body"
+}
+
+case "${1:-}" in
+    run) run ;;
+    ready) docker -H unix:///var/run/docker.sock info >/dev/null ;;
+    rootlesskit) rootlesskit ;;
+    *)
+        echo "usage: berth-engine run|ready|rootlesskit" >&2
+        exit 2
+        ;;
+esac

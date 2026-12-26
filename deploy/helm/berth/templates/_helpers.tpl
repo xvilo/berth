@@ -42,6 +42,21 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 {{- end }}
 
+{{/* Not empty when some sessions get a Docker engine. */}}
+{{- define "berth.usesDocker" -}}
+{{- $docker := default dict .Values.session.docker }}
+{{- $uses := $docker.enabled }}
+{{- range .Values.rules }}
+{{- if .docker }}{{ $uses = true }}{{ end }}
+{{- end }}
+{{- if $uses }}
+{{- if not $docker.image }}
+{{- fail "session.docker has no image. With helm upgrade, use --reset-then-reuse-values instead of --reuse-values" }}
+{{- end }}
+{{- "yes" }}
+{{- end }}
+{{- end }}
+
 {{- define "berth.config" -}}
 allowedRepos: {{ toJson .Values.allowedRepos }}
 maxSessions: {{ .Values.maxSessions }}
@@ -79,6 +94,16 @@ session:
   envFromSecrets: {{ toJson .envFromSecrets }}
   nodeSelector: {{ toJson .nodeSelector }}
   resources: {{ toJson .resources }}
+  {{- if include "berth.usesDocker" $ }}
+  {{- with .docker }}
+  docker:
+    enabled: {{ .enabled }}
+    image: {{ printf "%s:%s" .image.repository (default $.Chart.AppVersion .image.tag) | quote }}
+    imagePullPolicy: {{ .image.pullPolicy }}
+    storageSize: {{ .storageSize }}
+    resources: {{ toJson .resources }}
+  {{- end }}
+  {{- end }}
   {{- end }}
 rules: {{ toJson .Values.rules }}
 {{- end }}

@@ -17,6 +17,8 @@ pub enum ConfigError {
     ReservedEnv(String),
     #[error("session needs either githubTokenSecret or githubApp")]
     GitHubAuth,
+    #[error("a rule turns docker on, but session.docker doesn't say which image to use")]
+    NoDocker,
     #[error("githubApp needs a clientId, and an apiUrl that starts with https:// or http://")]
     GitHubApp,
 }
@@ -74,6 +76,30 @@ pub struct SessionSpec {
     pub resources: ResourceRequirements,
     #[serde(default)]
     pub node_selector: BTreeMap<String, String>,
+    #[serde(default)]
+    pub docker: Option<Docker>,
+}
+
+impl SessionSpec {
+    /// Set when the session gets a Docker engine.
+    #[must_use]
+    pub fn docker(&self) -> Option<&Docker> {
+        self.docker.as_ref().filter(|docker| docker.enabled)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Docker {
+    #[serde(default)]
+    pub enabled: bool,
+    pub image: String,
+    #[serde(default)]
+    pub image_pull_policy: Option<String>,
+    /// The most that images, containers and Docker's volumes may take.
+    pub storage_size: String,
+    #[serde(default)]
+    pub resources: ResourceRequirements,
 }
 
 fn default_permission_mode() -> String {
@@ -112,6 +138,7 @@ struct Rule {
     #[serde(default)]
     env_from_secrets: Vec<String>,
     resources: Option<ResourceRequirements>,
+    docker: Option<bool>,
 }
 
 impl Config {
@@ -124,6 +151,9 @@ impl Config {
             .into_iter()
             .map(|rule| {
                 check_env(&rule.env)?;
+                if rule.docker == Some(true) && file.session.docker.is_none() {
+                    return Err(ConfigError::NoDocker);
+                }
                 Ok((patterns(&rule.repos)?, rule))
             })
             .collect::<Result<_, ConfigError>>()?;
@@ -163,6 +193,9 @@ impl Rule {
         }
         if let Some(resources) = &self.resources {
             spec.resources = resources.clone();
+        }
+        if let (Some(enabled), Some(docker)) = (self.docker, &mut spec.docker) {
+            docker.enabled = enabled;
         }
         spec.env.extend(self.env.clone());
         spec.env_from_secrets.extend(self.env_from_secrets.clone());
@@ -348,6 +381,22 @@ rules:
     }
 
     #[test]
+    fn docker_is_off_unless_the_session_or_a_rule_turns_it_on() {
+        let docker = |enabled, rules| {
+            let docker = format!("  docker: {{ {enabled}image: engine:1, storageSize: 20Gi }}\n");
+            let config = config(&format!("{docker}{rules}"));
+            ["octo/a", "octo/b"].map(|name| config.session_for(&repo(name)).docker().is_some())
+        };
+        assert!(config("").session.docker().is_none());
+        assert_eq!(docker("", ""), [false, false]);
+        assert_eq!(docker("enabled: true, ", ""), [true, true]);
+        let on = "rules: [{ repos: [octo/a], docker: true }]";
+        assert_eq!(docker("", on), [true, false]);
+        let off = "rules: [{ repos: [octo/a], docker: false }]";
+        assert_eq!(docker("enabled: true, ", off), [false, true]);
+    }
+
+    #[test]
     fn mistakes_are_errors_at_start() {
         for extra in [
             "allowedRepo: ['x/*']",
@@ -355,6 +404,7 @@ rules:
             "rules: [{ repos: ['x/['] }]",
             "rules: [{ repos: ['x/*'], env: { GH_TOKEN: x } }]",
             "rules: [{ repos: ['x/*'], env: { BERTH_REPO: x } }]",
+            "rules: [{ repos: ['x/*'], docker: true }]",
         ] {
             assert!(
                 Config::parse(&format!("{SESSION}{extra}")).is_err(),

@@ -1,7 +1,7 @@
 name: Container
 
-# Publishes the images to ghcr.io/<owner>/berth and berth-session, and the
-# Helm chart to oci://ghcr.io/<owner>/charts/berth. A push to main publishes `main` and
+# Publishes the images to ghcr.io/<owner>/berth, berth-session and
+# berth-docker, and the Helm chart to oci://ghcr.io/<owner>/charts/berth. A push to main publishes `main` and
 # `sha-<commit>` images and a 0.0.0-sha.<commit> chart; a v* tag publishes
 # the version and `latest`.
 
@@ -27,6 +27,7 @@ jobs:
         image:
           - { name: berth, context: . }
           - { name: berth-session, context: session }
+          - { name: berth-docker, context: session, file: session/engine.Dockerfile }
         target:
           - { platform: linux/amd64, runner: ubuntu-24.04, arch: amd64 }
           - { platform: linux/arm64, runner: ubuntu-24.04-arm, arch: arm64 }
@@ -48,6 +49,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.image.context }}
+          file: ${{ matrix.image.file }}
           platforms: ${{ matrix.target.platform }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ matrix.image.name }}-${{ matrix.target.arch }}
@@ -72,7 +74,7 @@ jobs:
     needs: build
     strategy:
       matrix:
-        image: [{ name: berth }, { name: berth-session }]
+        image: [{ name: berth }, { name: berth-session }, { name: berth-docker }]
     runs-on: ubuntu-latest
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.image.name }}

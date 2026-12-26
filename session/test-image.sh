@@ -30,7 +30,8 @@ esac
 
 step "the tools run on $arch"
 docker run --rm --entrypoint bash "$image" -ec '
-    git --version; gh --version; jq --version; rg --version; mise --version; cc --version' >/dev/null
+    git --version; gh --version; jq --version; rg --version; mise --version; cc --version
+    docker --version; docker buildx version; docker compose version; socat -V' >/dev/null
 [ "$(docker run --rm --entrypoint uname "$image" -m)" = $machine ] || fail "not running as $machine"
 docker run --rm --entrypoint bash "$image" -ec "
     [ \"\$MISE_DATA_DIR\" = ~/.local/share/mise-$arch ]

@@ -7,8 +7,9 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: berth-session
       app.kubernetes.io/managed-by: berth
+    matchExpressions:
+      - { key: app.kubernetes.io/name, operator: In, values: [berth-session, berth-docker] }
   policyTypes: [Ingress, Egress]
   ingress: []
   egress:

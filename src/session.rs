@@ -126,8 +126,17 @@ pub fn session_id(repo: &Repo, branch: Option<&Branch>) -> String {
     format!("{}-{hash}", slug.trim_end_matches('-'))
 }
 
+/// The name of what runs a session's Docker engine. An id can already be as
+/// long as a name may be, so this has only the hash of it. An id never has two
+/// hyphens in a row, so no session can have this name.
+#[must_use]
+pub fn engine_name(id: &str) -> String {
+    format!("docker--{}", id.rsplit('-').next().unwrap_or(id))
+}
+
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     fn repo(value: &str) -> Repo {
@@ -183,6 +192,15 @@ mod tests {
     fn repo_rejects_names_longer_than_github_allows() {
         assert!(format!("{}/a", "o".repeat(40)).parse::<Repo>().is_err());
         assert!(format!("o/{}", "a".repeat(101)).parse::<Repo>().is_err());
+    }
+
+    #[test]
+    fn no_session_can_have_the_name_of_an_engine() {
+        for name in ["docker/x", "docker/_", "docker/-", "x--y/z--"] {
+            let id = session_id(&repo(name), None);
+            assert!(!id.contains("--"), "{id}");
+            assert!(engine_name(&id).starts_with("docker--"));
+        }
     }
 
     #[test]

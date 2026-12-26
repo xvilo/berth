@@ -54,11 +54,32 @@ session:
     limits:
       memory: 8Gi
 
+  # A Docker engine for each session, in a pod of its own next to it. Has to be
+  # turned on here, or for some repositories with "docker: true" in a rule. The
+  # README says what the cluster needs.
+  docker:
+    enabled: false
+    image:
+      repository: ghcr.io/xvilo/berth-docker
+      tag: "" # the chart's appVersion
+      pullPolicy: IfNotPresent
+    # The most that images, containers and Docker's own volumes may take on the
+    # node's disk. Over it, Kubernetes replaces the engine with an empty one.
+    storageSize: 20Gi
+    # For the engine and all its containers together.
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        memory: 4Gi
+
 # Changes for some repositories. Every rule that matches applies, in order.
 rules: []
 # - repos: [my-org/*]
 #   image: ghcr.io/my-org/session:1
 #   permissionMode: auto
+#   docker: true
 #   githubTokenSecret: { name: my-org-github, key: token }
 #   env: { APP_ENV: dev }
 #   envFromSecrets: [my-org-env]
@@ -74,7 +95,7 @@ login:
 
 networkPolicy:
   enabled: true
-  # Sessions reach DNS and the internet, not these ranges.
+  # Sessions and their containers reach DNS and the internet, not these ranges.
   blockedCidrs:
     - 10.0.0.0/8
     - 100.64.0.0/10
