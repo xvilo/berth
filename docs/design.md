@@ -57,8 +57,8 @@ domain, as GitHub or GitLab.
   hosts too.
 - **The token is in the variable that `gh` or `glab` reads for that host.** On GitHub
   Enterprise Server that is `GH_ENTERPRISE_TOKEN`, which `gh` never sends to
-  github.com. The exception is a domain on `ghe.com`: `gh` wants `GH_TOKEN` there,
-  and uses it for github.com too. `glab` sends its token to every host in its config,
+  github.com, but does send to another server if a command names one. On a domain of
+  `ghe.com` it wants `GH_TOKEN`, and uses that for github.com too. `glab` sends its token to every host in its config,
   and the one it makes itself has gitlab.com. So `berth-session` writes one with only
   the session's host.
 - **No port with GitHub.** `gh` leaves it out when it looks for the host among the

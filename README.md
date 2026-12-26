@@ -184,8 +184,9 @@ can't have stars.
 - **`access: read`** needs a GitHub App, so GitLab doesn't have it. There, a rule
   with a token that can only read does the same.
 - **A session only gets the token of its own host.** It can't push to another, or
-  read private repositories there. One exception: on a domain of `ghe.com`, `gh`
-  also offers it to github.com if somebody points it there.
+  read private repositories there. One exception: `gh` also offers it to
+  another host if a command names one. From GitHub Enterprise Server that is any host
+  but github.com and `ghe.com`, and from a domain of `ghe.com` it is just those two.
 - **On a private address:** the NetworkPolicy keeps sessions from private networks.
   Make an exception for the server:
 
