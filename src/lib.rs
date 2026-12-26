@@ -3,5 +3,6 @@ pub mod config;
 mod fake;
 pub mod manifests;
 pub mod mcp;
+pub mod metrics;
 pub mod session;
 pub mod sessions;

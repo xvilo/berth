@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Router;
 use axum::extract::{Request, State};
@@ -6,11 +7,16 @@ use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ServerCapabilities, ServerConfig,
+};
+use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use rmcp::{ServerHandler, tool, tool_handler, tool_router};
+use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
@@ -97,12 +103,20 @@ struct Stopped {
     stopped: String,
 }
 
-fn refusal(err: impl Into<Error>) -> CallToolResult {
-    let err = err.into();
-    if let Error::Kube(err) = &err {
-        tracing::error!("{err}");
+impl Berth {
+    fn refusal(&self, err: &Error) -> CallToolResult {
+        if let Error::Kube(err) = err {
+            tracing::error!("{err}");
+            self.0.metrics().tool_failed_on_kubernetes();
+        }
+        CallToolResult::error(vec![ContentBlock::text(err.to_string())])
     }
-    CallToolResult::error(vec![ContentBlock::text(err.to_string())])
+
+    async fn start(&self, repo: &str, branch: Option<&str>) -> Result<Session, Error> {
+        let repo: Repo = repo.parse()?;
+        let branch: Option<Branch> = branch.map(str::parse).transpose()?;
+        self.0.start(&repo, branch.as_ref()).await
+    }
 }
 
 #[tool_router]
@@ -117,13 +131,11 @@ impl Berth {
         &self,
         Parameters(Start { repo, branch }): Parameters<Start>,
     ) -> Result<Json<Session>, CallToolResult> {
-        let repo: Repo = repo.parse().map_err(refusal)?;
-        let branch: Option<Branch> = branch
-            .map(|branch| branch.parse())
-            .transpose()
-            .map_err(refusal)?;
-        let started = self.0.start(&repo, branch.as_ref()).await;
-        started.map(Json).map_err(refusal)
+        let started = self.start(&repo, branch.as_deref()).await;
+        started.map(Json).map_err(|err| {
+            self.0.metrics().not_started(&err);
+            self.refusal(&err)
+        })
     }
 
     #[tool(
@@ -131,8 +143,10 @@ impl Berth {
         annotations(read_only_hint = true)
     )]
     async fn list_sessions(&self) -> Result<Json<SessionList>, CallToolResult> {
-        let sessions = self.0.list().await.map_err(refusal)?;
-        Ok(Json(SessionList { sessions }))
+        let sessions = self.0.list().await;
+        sessions
+            .map(|sessions| Json(SessionList { sessions }))
+            .map_err(|err| self.refusal(&err))
     }
 
     #[tool(
@@ -145,7 +159,8 @@ impl Berth {
         &self,
         Parameters(Id { id }): Parameters<Id>,
     ) -> Result<Json<Status>, CallToolResult> {
-        self.0.status(&id).await.map(Json).map_err(refusal)
+        let status = self.0.status(&id).await;
+        status.map(Json).map_err(|err| self.refusal(&err))
     }
 
     #[tool(
@@ -157,14 +172,36 @@ impl Berth {
         &self,
         Parameters(Stop { id, discard_work }): Parameters<Stop>,
     ) -> Result<Json<Stopped>, CallToolResult> {
-        self.0.stop(&id, discard_work).await.map_err(refusal)?;
-        Ok(Json(Stopped { stopped: id }))
+        let stopped = self.0.stop(&id, discard_work).await;
+        stopped
+            .map(|()| Json(Stopped { stopped: id }))
+            .map_err(|err| {
+                self.0.metrics().not_stopped(&err);
+                self.refusal(&err)
+            })
     }
 }
 
 #[tool_handler]
 #[allow(clippy::unused_async_trait_impl)] // written by the macro
 impl ServerHandler for Berth {
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let tool = request.name.clone();
+        let asked = Instant::now();
+        let call = ToolCallContext::new(self, request, context);
+        let answer = Self::tool_router().call(call).await;
+        let worked = matches!(
+            &answer,
+            Ok(CallToolResponse::Complete(result)) if result.is_error != Some(true)
+        );
+        self.0.metrics().called(&tool, worked, asked.elapsed());
+        answer
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("berth", env!("CARGO_PKG_VERSION")))
@@ -186,7 +223,7 @@ mod tests {
     use crate::config::Config;
     use crate::fake::Fake;
 
-    fn app(fake: &Fake) -> Router {
+    fn sessions(fake: &Fake) -> Arc<Sessions> {
         let config = Config::parse(
             "
 allowedRepos: ['octo/*']
@@ -198,12 +235,25 @@ session:
 ",
         )
         .unwrap();
-        let sessions = Sessions::new(config, fake.client(), "berth", Arc::new(fake.clone()));
-        routes(Arc::new(sessions), "secret")
+        let inside = Arc::new(fake.clone());
+        Arc::new(Sessions::new(config, fake.client(), "berth", inside))
+    }
+
+    fn app(fake: &Fake) -> Router {
+        routes(sessions(fake), "secret")
     }
 
     async fn send(
         fake: &Fake,
+        token: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> (StatusCode, Value) {
+        send_to(app(fake), token, method, params).await
+    }
+
+    async fn send_to(
+        app: Router,
         token: Option<&str>,
         method: &str,
         params: Value,
@@ -218,7 +268,7 @@ session:
             request = request.header("authorization", token);
         }
         let request = request.body(Body::from(body.to_string())).unwrap();
-        let response = app(fake).oneshot(request).await.unwrap();
+        let response = app.oneshot(request).await.unwrap();
         let status = response.status();
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
@@ -323,5 +373,55 @@ session:
             let text = answer["content"][0]["text"].as_str().unwrap();
             assert!(text.contains(expected), "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn every_tool_has_statistics() {
+        let mut names: Vec<_> = Berth::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, crate::metrics::TOOLS);
+    }
+
+    #[tokio::test]
+    async fn calls_and_refusals_are_counted() {
+        let fake = Fake::default();
+        let sessions = sessions(&fake);
+        let app = routes(sessions.clone(), "secret");
+        for (tool, arguments) in [
+            ("start_session", json!({ "repo": "evil/x" })),
+            ("start_session", json!({ "repo": "no-owner" })),
+            ("start_session", json!({ "repo": "octo/a" })),
+            ("stop_session", json!({ "id": "missing" })),
+            ("list_sessions", json!({})),
+            ("made_up", json!({})),
+        ] {
+            let params = json!({ "name": tool, "arguments": arguments });
+            send_to(app.clone(), Some("Bearer secret"), "tools/call", params).await;
+        }
+        fake.set_broken(true);
+        let params = json!({ "name": "list_sessions", "arguments": {} });
+        send_to(app, Some("Bearer secret"), "tools/call", params).await;
+
+        let page = crate::metrics::render(&sessions);
+        for line in [
+            "berth_session_starts_total{outcome=\"not_allowed\"} 1",
+            "berth_session_starts_total{outcome=\"invalid\"} 1",
+            "berth_session_starts_total{outcome=\"started\"} 1",
+            "berth_session_stops_total{outcome=\"not_found\"} 1",
+            "berth_mcp_calls_total{tool=\"start_session\",result=\"ok\"} 1",
+            "berth_mcp_calls_total{tool=\"start_session\",result=\"error\"} 2",
+            "berth_mcp_calls_total{tool=\"list_sessions\",result=\"ok\"} 1",
+            "berth_mcp_calls_total{tool=\"list_sessions\",result=\"error\"} 1",
+            "berth_mcp_calls_total{tool=\"session_status\",result=\"ok\"} 0",
+            "berth_mcp_call_duration_seconds_count{tool=\"start_session\"} 3",
+            "berth_kubernetes_errors_total{source=\"tools\"} 1",
+        ] {
+            assert!(page.lines().any(|found| found == line), "{line} in {page}");
+        }
+        assert!(!page.contains("made_up"), "{page}");
     }
 }
