@@ -22,6 +22,26 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- default (printf "%s-login" (include "berth.fullname" .)) .Values.login.existingClaim }}
 {{- end }}
 
+{{- define "berth.appKeyDir" -}}
+/etc/berth-github-app
+{{- end }}
+
+{{/* Not empty when session tokens come from a GitHub App. */}}
+{{- define "berth.usesApp" -}}
+{{- with .Values.session.github }}
+{{- $app := default dict .app }}
+{{- if or $app.clientId $app.existingSecret }}
+{{- if .existingSecret }}
+{{- fail "set either session.github.existingSecret or session.github.app, not both" }}
+{{- end }}
+{{- if not (and $app.clientId $app.existingSecret) }}
+{{- fail "session.github.app needs both clientId and existingSecret" }}
+{{- end }}
+{{- "yes" }}
+{{- end }}
+{{- end }}
+{{- end }}
+
 {{- define "berth.config" -}}
 allowedRepos: {{ toJson .Values.allowedRepos }}
 maxSessions: {{ .Values.maxSessions }}
@@ -30,9 +50,20 @@ session:
   image: {{ printf "%s:%s" .image.repository (default $.Chart.AppVersion .image.tag) | quote }}
   imagePullPolicy: {{ .image.pullPolicy }}
   loginClaim: {{ include "berth.loginClaim" $ }}
+  {{- if include "berth.usesApp" $ }}
+  githubApp:
+    {{- with .github.app }}
+    clientId: {{ kindIs "float64" .clientId | ternary (int64 .clientId) .clientId | quote }}
+    privateKeyFile: {{ include "berth.appKeyDir" $ }}/private-key.pem
+    {{- with .apiUrl }}
+    apiUrl: {{ . | quote }}
+    {{- end }}
+    {{- end }}
+  {{- else }}
   githubTokenSecret:
-    name: {{ required "session.github.existingSecret is needed" .github.existingSecret }}
+    name: {{ required "session.github.existingSecret or session.github.app is needed" .github.existingSecret }}
     key: {{ .github.key }}
+  {{- end }}
   volumeSize: {{ .volume.size }}
   {{- with .volume.storageClass }}
   storageClass: {{ . }}

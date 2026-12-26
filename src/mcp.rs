@@ -15,6 +15,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
+use crate::github::Access;
 use crate::session::{Branch, Repo};
 use crate::sessions::{Error, Session, Sessions, Status};
 
@@ -69,6 +70,9 @@ struct Start {
     /// Branch to check out; made from the default branch if it doesn't exist.
     /// Leave out for the default branch.
     branch: Option<String>,
+    /// "write", or "read" for a session that can't change anything on GitHub.
+    #[serde(default)]
+    access: Access,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -99,8 +103,10 @@ struct Stopped {
 
 fn refusal(err: impl Into<Error>) -> CallToolResult {
     let err = err.into();
-    if let Error::Kube(err) = &err {
-        tracing::error!("{err}");
+    match &err {
+        Error::Kube(err) => tracing::error!("{err}"),
+        Error::GitHub(err) => tracing::warn!("{err}"),
+        _ => {}
     }
     CallToolResult::error(vec![ContentBlock::text(err.to_string())])
 }
@@ -111,18 +117,23 @@ impl Berth {
         description = "Start a Claude Code session for a GitHub repository in its own pod. Returns \
                        at once; the first start takes a few minutes. The session then shows up by \
                        itself in the user's Claude app and on claude.ai/code. If there already is \
-                       one for this repository and branch, that one is returned."
+                       one for this repository and branch, that one is returned, with the access \
+                       it was started with."
     )]
     async fn start_session(
         &self,
-        Parameters(Start { repo, branch }): Parameters<Start>,
+        Parameters(Start {
+            repo,
+            branch,
+            access,
+        }): Parameters<Start>,
     ) -> Result<Json<Session>, CallToolResult> {
         let repo: Repo = repo.parse().map_err(refusal)?;
         let branch: Option<Branch> = branch
             .map(|branch| branch.parse())
             .transpose()
             .map_err(refusal)?;
-        let started = self.0.start(&repo, branch.as_ref()).await;
+        let started = self.0.start(&repo, branch.as_ref(), access).await;
         started.map(Json).map_err(refusal)
     }
 
@@ -185,25 +196,35 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::fake::Fake;
+    use crate::fake::github::{CLIENT_ID, FakeGitHub, KEY_FILE};
 
-    fn app(fake: &Fake) -> Router {
-        let config = Config::parse(
-            "
+    const CONFIG: &str = "
 allowedRepos: ['octo/*']
 session:
   image: session:1
   loginClaim: berth-login
   githubTokenSecret: { name: github, key: token }
   volumeSize: 20Gi
-",
-        )
-        .unwrap();
-        let sessions = Sessions::new(config, fake.client(), "berth", Arc::new(fake.clone()));
+";
+
+    fn app_with(fake: &Fake, config: &str) -> Router {
+        let config = Config::parse(config).unwrap();
+        let sessions =
+            Sessions::new(config, fake.client(), "berth", Arc::new(fake.clone())).unwrap();
         routes(Arc::new(sessions), "secret")
     }
 
     async fn send(
         fake: &Fake,
+        token: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> (StatusCode, Value) {
+        send_to(app_with(fake, CONFIG), token, method, params).await
+    }
+
+    async fn send_to(
+        app: Router,
         token: Option<&str>,
         method: &str,
         params: Value,
@@ -218,7 +239,7 @@ session:
             request = request.header("authorization", token);
         }
         let request = request.body(Body::from(body.to_string())).unwrap();
-        let response = app(fake).oneshot(request).await.unwrap();
+        let response = app.oneshot(request).await.unwrap();
         let status = response.status();
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
@@ -243,7 +264,10 @@ session:
     #[tokio::test]
     async fn health_needs_no_token() {
         let request = Request::get("/healthz").body(Body::empty()).unwrap();
-        let response = app(&Fake::default()).oneshot(request).await.unwrap();
+        let response = app_with(&Fake::default(), CONFIG)
+            .oneshot(request)
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
     }
 
@@ -311,12 +335,39 @@ session:
     }
 
     #[tokio::test]
+    async fn access_can_be_chosen_and_is_shown() {
+        let fake = Fake::default();
+        let github = FakeGitHub::start(&["octo/harbor", "octo/pier"]).await;
+        let secret = "githubTokenSecret: { name: github, key: token }";
+        let app = format!(
+            "githubApp: {{ clientId: {CLIENT_ID}, privateKeyFile: {KEY_FILE}, apiUrl: '{}' }}",
+            github.url
+        );
+        let router = app_with(&fake, &CONFIG.replace(secret, &app));
+        let start = |arguments| {
+            let params = json!({ "name": "start_session", "arguments": arguments });
+            send_to(router.clone(), Some("Bearer secret"), "tools/call", params)
+        };
+        let (_, read) = start(json!({ "repo": "octo/harbor", "access": "read" })).await;
+        assert_eq!(read["result"]["structuredContent"]["access"], "read");
+        let (_, write) = start(json!({ "repo": "octo/pier" })).await;
+        assert_eq!(write["result"]["structuredContent"]["access"], "write");
+        let (_, refused) = start(json!({ "repo": "octo/quay" })).await;
+        assert_eq!(refused["result"]["isError"], true);
+        assert!(!format!("{read}{write}{refused}").contains("ghs_"));
+    }
+
+    #[tokio::test]
     async fn mistakes_come_back_as_readable_tool_errors() {
         let fake = Fake::default();
         for (arguments, expected) in [
             (json!({ "repo": "evil/x" }), "allowedRepos"),
             (json!({ "repo": "harbor" }), "owner/name"),
             (json!({ "repo": "octo/a", "branch": "-x" }), "valid branch"),
+            (
+                json!({ "repo": "octo/a", "access": "read" }),
+                "fixed GitHub token",
+            ),
         ] {
             let answer = call(&fake, "start_session", arguments).await;
             assert_eq!(answer["isError"], true);

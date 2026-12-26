@@ -1,9 +1,11 @@
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
+use std::sync::{self, Arc};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use k8s_openapi::api::apps::v1::StatefulSet;
-use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
+use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod, Secret};
 use kube::api::{Api, AttachParams, DeleteParams, ListParams, LogParams, PostParams};
 use kube::{Client, Resource, ResourceExt};
 use serde::{Deserialize, Serialize};
@@ -11,11 +13,18 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 
 use crate::config::Config;
-use crate::manifests::{BRANCH, CONTAINER, MANAGED_BY, REPO, SELECTOR, stateful_set};
+use crate::github::{self, Access, App, Token};
+use crate::manifests::{
+    ACCESS, BRANCH, CONTAINER, MANAGED_BY, REPO, SELECTOR, stateful_set, token_secret,
+};
 use crate::session::{Branch, InvalidName, Repo, session_id};
 
 const LOG_LINES: i64 = 20;
 const EXEC_TIMEOUT: Duration = Duration::from_secs(20);
+/// Half of a token's hour, so a pod has a working one through half an hour
+/// without berth or GitHub.
+const RENEW_BEFORE: Duration = Duration::from_mins(30);
+const RENEW_EVERY: Duration = Duration::from_mins(1);
 /// Reasons a container waits that don't pass by themselves.
 const FAILURES: [&str; 6] = [
     "CrashLoopBackOff",
@@ -42,6 +51,10 @@ pub struct Session {
     pub repo: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// What the session may do in the repository. Absent when it uses a fixed
+    /// GitHub token, which decides that by itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<Access>,
     pub state: State,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -90,6 +103,13 @@ pub enum Error {
         "could not check {id} for unpushed work ({reason}). Stop with discard_work to remove it anyway"
     )]
     Unchecked { id: String, reason: String },
+    #[error(
+        "{0} uses a fixed GitHub token, which berth can't limit to reading. Leave out access to \
+         give the session what that token allows"
+    )]
+    AccessNotLimited(Repo),
+    #[error(transparent)]
+    GitHub(#[from] github::Error),
     #[error("Kubernetes: {0}")]
     Kube(#[from] kube::Error),
 }
@@ -99,33 +119,52 @@ pub struct Sessions {
     client: Client,
     namespace: String,
     inside: Arc<dyn Inside>,
-    starting: Mutex<()>,
+    app: Option<App>,
+    /// Tokens that may still work, per session and oldest first. Lost when
+    /// berth restarts: then every session gets a new one.
+    tokens: sync::Mutex<BTreeMap<String, Vec<Token>>>,
+    /// Held while a session is made, removed or given a new token.
+    changing: Mutex<()>,
 }
 
 impl Sessions {
-    #[must_use]
-    pub fn new(config: Config, client: Client, namespace: &str, inside: Arc<dyn Inside>) -> Self {
-        Self {
+    pub fn new(
+        config: Config,
+        client: Client,
+        namespace: &str,
+        inside: Arc<dyn Inside>,
+    ) -> Result<Self, github::SetupError> {
+        let app = config.session.github_app.as_ref();
+        Ok(Self {
+            app: app.map(App::new).transpose()?,
             config,
             client,
             namespace: namespace.to_owned(),
             inside,
-            starting: Mutex::new(()),
-        }
+            tokens: sync::Mutex::default(),
+            changing: Mutex::new(()),
+        })
     }
 
-    pub async fn start(&self, repo: &Repo, branch: Option<&Branch>) -> Result<Session, Error> {
+    pub async fn start(
+        &self,
+        repo: &Repo,
+        branch: Option<&Branch>,
+        access: Access,
+    ) -> Result<Session, Error> {
         if !self.config.allows(repo) {
             return Err(Error::NotAllowed(repo.clone()));
         }
         let id = session_id(repo, branch);
-        let _starting = self.starting.lock().await;
+        let _changing = self.changing.lock().await;
 
         if let Some(set) = self.sets().get_opt(&id).await? {
             let pod = self.pods().get_opt(&pod_name(&id)).await?;
             let session = describe(&set, pod.as_ref());
             return if session.state == State::Stopping {
                 Err(Error::StillStopping(id))
+            } else if access == Access::Read && session.access.is_none() {
+                Err(Error::AccessNotLimited(repo.clone()))
             } else {
                 Ok(session)
             };
@@ -144,10 +183,139 @@ impl Sessions {
             return Err(Error::LimitReached(max));
         }
 
-        let set = stateful_set(&id, repo, branch, &self.config.session_for(repo));
-        let set = self.sets().create(&PostParams::default(), &set).await?;
+        let spec = self.config.session_for(repo);
+        let set = match &self.app {
+            Some(app) if spec.github_token_secret.is_none() => {
+                let set = stateful_set(&id, repo, branch, Some(access), &spec);
+                self.create_with_token(app, repo, access, &set).await?
+            }
+            _ if access == Access::Read => return Err(Error::AccessNotLimited(repo.clone())),
+            _ => {
+                let set = stateful_set(&id, repo, branch, None, &spec);
+                self.sets().create(&PostParams::default(), &set).await?
+            }
+        };
         tracing::info!(%id, %repo, "session started");
         Ok(describe(&set, None))
+    }
+
+    async fn create_with_token(
+        &self,
+        app: &App,
+        repo: &Repo,
+        access: Access,
+        set: &StatefulSet,
+    ) -> Result<StatefulSet, Error> {
+        let token = app.token(repo, access).await?;
+        let set = match self.sets().create(&PostParams::default(), set).await {
+            Ok(set) => set,
+            Err(err) => {
+                revoke(app, &set.name_any(), &token).await;
+                return Err(err.into());
+            }
+        };
+        // Only now is there a uid that makes the Secret go when the set goes.
+        // The pod waits for it.
+        let id = set.name_any();
+        if let Err(err) = self.write_token(&set, &token).await {
+            let removed = self.sets().delete(&id, &DeleteParams::foreground()).await;
+            if let Err(err) = removed {
+                tracing::error!(%id, "could not remove the session that got no token: {err}");
+            }
+            revoke(app, &id, &token).await;
+            return Err(err.into());
+        }
+        self.keep(&id, token);
+        Ok(set)
+    }
+
+    /// Replaces the Secret without reading it, which berth has no right to.
+    async fn write_token(&self, set: &StatefulSet, token: &Token) -> Result<(), kube::Error> {
+        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
+        let secret = token_secret(set, token.secret());
+        let params = PostParams::default();
+        match secrets.replace(&secret.name_any(), &params, &secret).await {
+            Err(kube::Error::Api(status)) if status.is_not_found() => {
+                secrets.create(&params, &secret).await?;
+            }
+            result => {
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Renews tokens for as long as berth runs.
+    pub async fn keep_tokens_fresh(&self) -> Infallible {
+        loop {
+            self.renew_tokens().await;
+            tokio::time::sleep(RENEW_EVERY).await;
+        }
+    }
+
+    /// Gives every session whose token is nearly over a new one, once.
+    pub async fn renew_tokens(&self) {
+        let Some(app) = &self.app else { return };
+        let running = match self.sets().list(&ours()).await {
+            Ok(sets) => sets.iter().map(ResourceExt::name_any).collect(),
+            Err(err) => {
+                tracing::error!("could not look for tokens to renew: {err}");
+                BTreeSet::new()
+            }
+        };
+        let known: Vec<_> = self.tokens().keys().cloned().collect();
+        for id in running.into_iter().chain(known).collect::<BTreeSet<_>>() {
+            if let Err(err) = self.renew_token(app, &id).await {
+                tracing::warn!(%id, "could not renew the GitHub token, trying again soon: {err}");
+            }
+        }
+    }
+
+    async fn renew_token(&self, app: &App, id: &str) -> Result<(), Error> {
+        let changing = self.changing.lock().await;
+        let set = self.sets().get_opt(id).await?;
+        let Some(set) = set.filter(|set| set.meta().deletion_timestamp.is_none()) else {
+            let tokens = self.take_tokens(id);
+            drop(changing);
+            revoke_all(app, id, &tokens).await;
+            return Ok(());
+        };
+        let fresh = |tokens: &Vec<Token>| {
+            let newest = tokens.last();
+            newest.is_some_and(|token| !token.expires_within(RENEW_BEFORE))
+        };
+        let Some(access) = access(&set) else {
+            return Ok(());
+        };
+        if self.tokens().get(id).is_some_and(fresh) {
+            return Ok(());
+        }
+        let repo = set.annotations().get(REPO).map_or("", String::as_str);
+        let token = app.token(&repo.parse()?, access).await?;
+        if let Err(err) = self.write_token(&set, &token).await {
+            revoke(app, id, &token).await;
+            return Err(err.into());
+        }
+        self.keep(id, token);
+        tracing::info!(%id, "GitHub token renewed");
+        Ok(())
+    }
+
+    fn keep(&self, id: &str, token: Token) {
+        let mut tokens = self.tokens();
+        let tokens = tokens.entry(id.to_owned()).or_default();
+        tokens.retain(|token| !token.expires_within(Duration::ZERO));
+        tokens.push(token);
+    }
+
+    fn take_tokens(&self, id: &str) -> Vec<Token> {
+        self.tokens().remove(id).unwrap_or_default()
+    }
+
+    fn tokens(&self) -> sync::MutexGuard<'_, BTreeMap<String, Vec<Token>>> {
+        self.tokens
+            .lock()
+            .unwrap_or_else(sync::PoisonError::into_inner)
     }
 
     pub async fn list(&self) -> Result<Vec<Session>, Error> {
@@ -212,8 +380,15 @@ impl Sessions {
                 }
             }
         }
-        self.sets().delete(id, &DeleteParams::foreground()).await?;
+        let tokens = {
+            let _changing = self.changing.lock().await;
+            self.sets().delete(id, &DeleteParams::foreground()).await?;
+            self.take_tokens(id)
+        };
         tracing::info!(%id, discard_work, "session stopped");
+        if let Some(app) = &self.app {
+            revoke_all(app, id, &tokens).await;
+        }
         Ok(())
     }
 
@@ -239,6 +414,19 @@ impl Sessions {
     }
 }
 
+async fn revoke_all(app: &App, id: &str, tokens: &[Token]) {
+    for token in tokens {
+        revoke(app, id, token).await;
+    }
+}
+
+/// A token that can't be revoked is over within the hour anyway.
+async fn revoke(app: &App, id: &str, token: &Token) {
+    if let Err(err) = app.revoke(token).await {
+        tracing::warn!(%id, "could not revoke a GitHub token: {err}");
+    }
+}
+
 fn ours() -> ListParams {
     ListParams::default().labels(SELECTOR)
 }
@@ -257,11 +445,16 @@ fn describe(set: &StatefulSet, pod: Option<&Pod>) -> Session {
         id: set.name_any(),
         repo: set.annotations().get(REPO).cloned().unwrap_or_default(),
         branch: set.annotations().get(BRANCH).cloned(),
+        access: access(set),
         state,
         message,
         link: None,
         created_at: set.creation_timestamp().map(|time| time.0.to_string()),
     }
+}
+
+fn access(set: &StatefulSet) -> Option<Access> {
+    Access::from_name(set.annotations().get(ACCESS)?)
 }
 
 fn pod_state(pod: Option<&Pod>) -> (State, Option<String>) {
@@ -342,3 +535,5 @@ impl Inside for Exec {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod token_tests;

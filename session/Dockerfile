@@ -20,7 +20,7 @@ RUN usermod --login agent --home /home/agent --move-home vscode \
     && chmod 0440 /etc/sudoers.d/agent \
     && rm /etc/sudoers.d/vscode
 
-COPY berth-session /usr/local/bin/berth-session
+COPY berth-session gh /usr/local/bin/
 
 # Claude Code and mise's tools live in the home volume, so they stay across
 # restarts and can update themselves.

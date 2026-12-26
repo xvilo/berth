@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use k8s_openapi::api::core::v1::ResourceRequirements;
@@ -14,6 +15,10 @@ pub enum ConfigError {
     Pattern(#[from] globset::Error),
     #[error("env {0} is set by berth and can't be overridden")]
     ReservedEnv(String),
+    #[error("session needs either githubTokenSecret or githubApp")]
+    GitHubAuth,
+    #[error("githubApp needs a clientId, and an apiUrl that starts with https:// or http://")]
+    GitHubApp,
 }
 
 #[derive(Debug, Clone)]
@@ -47,7 +52,11 @@ pub struct SessionSpec {
     #[serde(default)]
     pub image_pull_policy: Option<String>,
     pub login_claim: String,
-    pub github_token_secret: SecretKey,
+    /// None when berth makes a token for each session with its GitHub App.
+    #[serde(default)]
+    pub github_token_secret: Option<SecretKey>,
+    #[serde(default)]
+    pub github_app: Option<GitHubApp>,
     pub volume_size: String,
     #[serde(default)]
     pub storage_class: Option<String>,
@@ -78,6 +87,19 @@ pub struct SecretKey {
     pub key: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GitHubApp {
+    pub client_id: String,
+    pub private_key_file: PathBuf,
+    #[serde(default = "default_api_url")]
+    pub api_url: String,
+}
+
+fn default_api_url() -> String {
+    "https://api.github.com".to_owned()
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Rule {
@@ -96,6 +118,7 @@ impl Config {
     pub fn parse(yaml: &str) -> Result<Self, ConfigError> {
         let file: ConfigFile = serde_yaml_ng::from_str(yaml)?;
         check_env(&file.session.env)?;
+        check_github(&file.session)?;
         let rules = file
             .rules
             .into_iter()
@@ -136,7 +159,7 @@ impl Rule {
             spec.permission_mode.clone_from(mode);
         }
         if let Some(secret) = &self.github_token_secret {
-            spec.github_token_secret = secret.clone();
+            spec.github_token_secret = Some(secret.clone());
         }
         if let Some(resources) = &self.resources {
             spec.resources = resources.clone();
@@ -158,6 +181,20 @@ fn patterns(globs: &[String]) -> Result<GlobSet, ConfigError> {
         );
     }
     Ok(set.build()?)
+}
+
+fn check_github(session: &SessionSpec) -> Result<(), ConfigError> {
+    match (&session.github_token_secret, &session.github_app) {
+        (Some(_), None) => Ok(()),
+        (None, Some(app)) => {
+            let url = ["https://", "http://"].map(|scheme| app.api_url.starts_with(scheme));
+            if app.client_id.is_empty() || !url.contains(&true) {
+                return Err(ConfigError::GitHubApp);
+            }
+            Ok(())
+        }
+        _ => Err(ConfigError::GitHubAuth),
+    }
 }
 
 fn check_env(env: &BTreeMap<String, String>) -> Result<(), ConfigError> {
@@ -187,6 +224,14 @@ session:
   env: { TZ: Europe/Amsterdam, LEVEL: base }
   envFromSecrets: [shared]
 ";
+
+    const TOKEN: &str = "  githubTokenSecret: { name: github, key: token }\n";
+    const APP: &str =
+        "  githubApp: { clientId: Iv1.abc, privateKeyFile: /etc/berth-app/key.pem }\n";
+
+    fn with_app(github: &str) -> String {
+        SESSION.replace(TOKEN, github)
+    }
 
     fn config(extra: &str) -> Config {
         Config::parse(&format!("{SESSION}{extra}")).unwrap()
@@ -243,7 +288,7 @@ rules:
         let spec = config.session_for(&repo("acme-labs/app"));
         assert_eq!(spec.image, "custom");
         assert_eq!(spec.permission_mode, "auto");
-        assert_eq!(spec.github_token_secret.name, "acme");
+        assert_eq!(spec.github_token_secret.unwrap().name, "acme");
         assert_eq!(spec.env["TZ"], "Europe/Amsterdam");
         assert_eq!(spec.env["LEVEL"], "rule");
         assert_eq!(spec.env["EXTRA"], "1");
@@ -257,6 +302,49 @@ rules:
         let config = config("rules: [{ repos: ['x/*'], image: a }, { repos: ['x/y'], image: b }]");
         assert_eq!(config.session_for(&repo("x/y")).image, "b");
         assert_eq!(config.session_for(&repo("x/z")).image, "a");
+    }
+
+    #[test]
+    fn an_app_takes_the_place_of_the_token_secret() {
+        let config = Config::parse(&with_app(APP)).unwrap();
+        let spec = config.session_for(&repo("octo/harbor"));
+        assert_eq!(spec.github_token_secret, None);
+        let app = config.session.github_app.unwrap();
+        assert_eq!(app.client_id, "Iv1.abc");
+        assert_eq!(
+            app.private_key_file,
+            PathBuf::from("/etc/berth-app/key.pem")
+        );
+        assert_eq!(app.api_url, "https://api.github.com");
+    }
+
+    #[test]
+    fn a_rule_can_switch_repos_from_the_app_to_a_fixed_token() {
+        let rule =
+            "rules: [{ repos: ['acme-labs/*'], githubTokenSecret: { name: acme, key: pat } }]";
+        let config = Config::parse(&format!("{}{rule}", with_app(APP))).unwrap();
+        let token = |name| config.session_for(&repo(name)).github_token_secret;
+        assert_eq!(token("acme-labs/app").unwrap().name, "acme");
+        assert_eq!(token("octo/harbor"), None);
+    }
+
+    #[test]
+    fn exactly_one_of_token_secret_and_app_is_needed() {
+        for github in [String::new(), format!("{TOKEN}{APP}")] {
+            let result = Config::parse(&with_app(&github));
+            assert!(
+                matches!(result, Err(ConfigError::GitHubAuth)),
+                "{github:?}: {result:?}"
+            );
+        }
+        for app in [
+            "  githubApp: { clientId: Iv1.abc }\n",
+            "  githubApp: { clientId: '', privateKeyFile: /key }\n",
+            "  githubApp: { clientId: a, privateKeyFile: /key, installationId: 1 }\n",
+            "  githubApp: { clientId: a, privateKeyFile: /key, apiUrl: api.github.com }\n",
+        ] {
+            assert!(Config::parse(&with_app(app)).is_err(), "{app}");
+        }
     }
 
     #[test]

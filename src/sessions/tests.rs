@@ -17,7 +17,7 @@ session:
 ",
     )
     .unwrap();
-    Sessions::new(config, fake.client(), "berth", Arc::new(fake.clone()))
+    Sessions::new(config, fake.client(), "berth", Arc::new(fake.clone())).unwrap()
 }
 
 fn repo(value: &str) -> Repo {
@@ -61,7 +61,7 @@ fn report(unsaved: &[&str]) -> Report {
 async fn start_creates_a_session() {
     let fake = Fake::default();
     let session = sessions(&fake)
-        .start(&repo("octo/harbor"), None)
+        .start(&repo("octo/harbor"), None, Access::Write)
         .await
         .unwrap();
     assert_eq!(session.repo, "octo/harbor");
@@ -73,7 +73,9 @@ async fn start_creates_a_session() {
 #[tokio::test]
 async fn start_refuses_a_repo_that_is_not_allowed() {
     let fake = Fake::default();
-    let result = sessions(&fake).start(&repo("evil/harbor"), None).await;
+    let result = sessions(&fake)
+        .start(&repo("evil/harbor"), None, Access::Write)
+        .await;
     assert!(matches!(result, Err(Error::NotAllowed(_))), "{result:?}");
     assert_eq!(fake.count(), 0);
 }
@@ -82,9 +84,15 @@ async fn start_refuses_a_repo_that_is_not_allowed() {
 async fn starting_twice_returns_the_same_session() {
     let fake = Fake::default();
     let sessions = sessions(&fake);
-    let first = sessions.start(&repo("octo/harbor"), None).await.unwrap();
+    let first = sessions
+        .start(&repo("octo/harbor"), None, Access::Write)
+        .await
+        .unwrap();
     fake.put_pod(&first.id, &ready());
-    let second = sessions.start(&repo("octo/Harbor"), None).await.unwrap();
+    let second = sessions
+        .start(&repo("octo/Harbor"), None, Access::Write)
+        .await
+        .unwrap();
     assert_eq!(second.id, first.id);
     assert_eq!(second.state, State::Connected);
     assert_eq!(fake.count(), 1);
@@ -94,10 +102,21 @@ async fn starting_twice_returns_the_same_session() {
 async fn an_existing_session_is_returned_even_at_the_limit() {
     let fake = Fake::default();
     let sessions = sessions(&fake);
-    sessions.start(&repo("octo/a"), None).await.unwrap();
-    sessions.start(&repo("octo/b"), None).await.unwrap();
-    assert!(sessions.start(&repo("octo/a"), None).await.is_ok());
-    let third = sessions.start(&repo("octo/c"), None).await;
+    sessions
+        .start(&repo("octo/a"), None, Access::Write)
+        .await
+        .unwrap();
+    sessions
+        .start(&repo("octo/b"), None, Access::Write)
+        .await
+        .unwrap();
+    assert!(
+        sessions
+            .start(&repo("octo/a"), None, Access::Write)
+            .await
+            .is_ok()
+    );
+    let third = sessions.start(&repo("octo/c"), None, Access::Write).await;
     assert!(matches!(third, Err(Error::LimitReached(2))), "{third:?}");
 }
 
@@ -106,7 +125,12 @@ async fn simultaneous_starts_stay_within_the_limit() {
     let fake = Fake::default();
     let sessions = sessions(&fake);
     let repos = ["octo/a", "octo/b", "octo/c", "octo/d"].map(repo);
-    futures_util::future::join_all(repos.iter().map(|repo| sessions.start(repo, None))).await;
+    futures_util::future::join_all(
+        repos
+            .iter()
+            .map(|repo| sessions.start(repo, None, Access::Write)),
+    )
+    .await;
     assert_eq!(fake.count(), 2);
 }
 
@@ -115,7 +139,9 @@ async fn start_waits_for_the_old_volume_to_be_gone() {
     let fake = Fake::default();
     let id = session_id(&repo("octo/harbor"), None);
     fake.put_claim(&format!("home-{id}-0"));
-    let result = sessions(&fake).start(&repo("octo/harbor"), None).await;
+    let result = sessions(&fake)
+        .start(&repo("octo/harbor"), None, Access::Write)
+        .await;
     assert!(matches!(result, Err(Error::StillStopping(_))), "{result:?}");
     assert_eq!(fake.count(), 0);
 }
@@ -124,11 +150,17 @@ async fn start_waits_for_the_old_volume_to_be_gone() {
 async fn start_does_not_return_a_session_that_is_going_away() {
     let fake = Fake::default();
     let sessions = sessions(&fake);
-    let id = sessions.start(&repo("octo/harbor"), None).await.unwrap().id;
+    let id = sessions
+        .start(&repo("octo/harbor"), None, Access::Write)
+        .await
+        .unwrap()
+        .id;
     let mut set = fake.set(&id).unwrap();
     set["metadata"]["deletionTimestamp"] = "2026-12-26T11:00:00Z".into();
     fake.put_set(&id, set);
-    let result = sessions.start(&repo("octo/harbor"), None).await;
+    let result = sessions
+        .start(&repo("octo/harbor"), None, Access::Write)
+        .await;
     assert!(matches!(result, Err(Error::StillStopping(_))), "{result:?}");
     assert_eq!(sessions.list().await.unwrap()[0].state, State::Stopping);
 }
@@ -140,7 +172,7 @@ async fn list_leaves_out_other_stateful_sets() {
     let sessions = sessions(&fake);
     let branch = "feat/x".parse().unwrap();
     let id = sessions
-        .start(&repo("octo/harbor"), Some(&branch))
+        .start(&repo("octo/harbor"), Some(&branch), Access::Write)
         .await
         .unwrap()
         .id;
@@ -170,7 +202,11 @@ async fn status_and_stop_do_not_touch_other_stateful_sets() {
 async fn status_adds_what_the_pod_reports() {
     let fake = Fake::default();
     let sessions = sessions(&fake);
-    let id = sessions.start(&repo("octo/harbor"), None).await.unwrap().id;
+    let id = sessions
+        .start(&repo("octo/harbor"), None, Access::Write)
+        .await
+        .unwrap()
+        .id;
     fake.put_pod(
         &id,
         &json!({ "phase": "Running", "containerStatuses": [running(false)] }),
@@ -193,7 +229,11 @@ async fn status_adds_what_the_pod_reports() {
 async fn status_works_before_there_is_a_pod() {
     let fake = Fake::default();
     let sessions = sessions(&fake);
-    let id = sessions.start(&repo("octo/harbor"), None).await.unwrap().id;
+    let id = sessions
+        .start(&repo("octo/harbor"), None, Access::Write)
+        .await
+        .unwrap()
+        .id;
     let status = sessions.status(&id).await.unwrap();
     assert_eq!(status.session.state, State::Starting);
     assert_eq!(status.log, Vec::<String>::new());
@@ -203,7 +243,11 @@ async fn status_works_before_there_is_a_pod() {
 async fn stop_refuses_to_lose_work() {
     let fake = Fake::default();
     let sessions = sessions(&fake);
-    let id = sessions.start(&repo("octo/harbor"), None).await.unwrap().id;
+    let id = sessions
+        .start(&repo("octo/harbor"), None, Access::Write)
+        .await
+        .unwrap()
+        .id;
     fake.put_pod(&id, &ready());
     fake.put_report(report(&["1 unpushed commit"]));
     let result = sessions.stop(&id, false).await;
@@ -218,7 +262,11 @@ async fn stop_refuses_to_lose_work() {
 async fn stop_refuses_when_it_cannot_check() {
     let fake = Fake::default();
     let sessions = sessions(&fake);
-    let id = sessions.start(&repo("octo/harbor"), None).await.unwrap().id;
+    let id = sessions
+        .start(&repo("octo/harbor"), None, Access::Write)
+        .await
+        .unwrap()
+        .id;
     let result = sessions.stop(&id, false).await;
     assert!(matches!(result, Err(Error::Unchecked { .. })), "{result:?}");
     assert_eq!(fake.count(), 1);
@@ -228,7 +276,11 @@ async fn stop_refuses_when_it_cannot_check() {
 async fn stop_removes_a_clean_session_after_its_pod() {
     let fake = Fake::default();
     let sessions = sessions(&fake);
-    let id = sessions.start(&repo("octo/harbor"), None).await.unwrap().id;
+    let id = sessions
+        .start(&repo("octo/harbor"), None, Access::Write)
+        .await
+        .unwrap()
+        .id;
     fake.put_pod(&id, &ready());
     fake.put_report(report(&[]));
     sessions.stop(&id, false).await.unwrap();
@@ -240,7 +292,11 @@ async fn stop_removes_a_clean_session_after_its_pod() {
 async fn stop_can_discard_work() {
     let fake = Fake::default();
     let sessions = sessions(&fake);
-    let id = sessions.start(&repo("octo/harbor"), None).await.unwrap().id;
+    let id = sessions
+        .start(&repo("octo/harbor"), None, Access::Write)
+        .await
+        .unwrap()
+        .id;
     fake.put_report(report(&["1 unpushed commit"]));
     sessions.stop(&id, true).await.unwrap();
     assert_eq!(fake.count(), 0);
@@ -291,19 +347,35 @@ fn a_pod_without_a_node_says_why() {
 async fn a_session_that_is_going_away_does_not_count_toward_the_limit() {
     let fake = Fake::default();
     let sessions = sessions(&fake);
-    sessions.start(&repo("octo/a"), None).await.unwrap();
-    let id = sessions.start(&repo("octo/b"), None).await.unwrap().id;
+    sessions
+        .start(&repo("octo/a"), None, Access::Write)
+        .await
+        .unwrap();
+    let id = sessions
+        .start(&repo("octo/b"), None, Access::Write)
+        .await
+        .unwrap()
+        .id;
     let mut set = fake.set(&id).unwrap();
     set["metadata"]["deletionTimestamp"] = "2026-12-26T11:00:00Z".into();
     fake.put_set(&id, set);
-    assert!(sessions.start(&repo("octo/c"), None).await.is_ok());
+    assert!(
+        sessions
+            .start(&repo("octo/c"), None, Access::Write)
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
 async fn an_id_cannot_point_at_another_api_path() {
     let fake = Fake::default();
     let sessions = sessions(&fake);
-    let id = sessions.start(&repo("octo/a"), None).await.unwrap().id;
+    let id = sessions
+        .start(&repo("octo/a"), None, Access::Write)
+        .await
+        .unwrap()
+        .id;
     for id in [
         "",
         "../statefulsets",

@@ -2,6 +2,7 @@
 # berth-session run     the pod's main process: clone, wait for a login, serve Remote Control
 # berth-session ready   succeeds while Remote Control is connected
 # berth-session status  what berth asks before it reports on or removes a session, as JSON
+# berth-session credential get   git's login on GitHub, from the token file
 set -euo pipefail
 
 run_dir=${BERTH_RUN_DIR:-/tmp/berth}
@@ -17,6 +18,26 @@ set_state() {
 }
 
 state() { cat "$run_dir/state" 2>/dev/null || echo starting; }
+
+set_up_git() {
+    local helper=credential.https://github.com.helper
+    if [ -n "${BERTH_GITHUB_TOKEN_FILE:-}" ]; then
+        # The empty one drops helpers from other config files.
+        git config --global --replace-all "$helper" ""
+        git config --global --add "$helper" "!berth-session credential"
+    else
+        gh auth setup-git --hostname github.com
+    fi
+    [ -z "${BERTH_GIT_USER_NAME:-}" ] || git config --global user.name "$BERTH_GIT_USER_NAME"
+    [ -z "${BERTH_GIT_USER_EMAIL:-}" ] || git config --global user.email "$BERTH_GIT_USER_EMAIL"
+}
+
+credential() {
+    [ "$1" = get ] || return 0
+    local token
+    token=$(<"$BERTH_GITHUB_TOKEN_FILE") || return
+    printf 'username=x-access-token\npassword=%s\n' "$token"
+}
 
 clone() {
     [ -d "$checkout" ] && return
@@ -90,9 +111,7 @@ run() {
     mkdir -p "$run_dir"
     set_state starting
 
-    gh auth setup-git --hostname github.com
-    [ -z "${BERTH_GIT_USER_NAME:-}" ] || git config --global user.name "$BERTH_GIT_USER_NAME"
-    [ -z "${BERTH_GIT_USER_EMAIL:-}" ] || git config --global user.email "$BERTH_GIT_USER_EMAIL"
+    set_up_git
     clone
     if ! command -v claude >/dev/null; then
         say "installing Claude Code"
@@ -147,8 +166,9 @@ case "${1:-}" in
     run) run ;;
     ready) [ "$(state)" = connected ] ;;
     status) status ;;
+    credential) credential "${2:-}" ;;
     *)
-        echo "usage: berth-session run|ready|status" >&2
+        echo "usage: berth-session run|ready|status|credential" >&2
         exit 2
         ;;
 esac

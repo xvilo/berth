@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: shellcheck -S warning session/berth-session session/test.sh test/e2e/run.sh test/e2e/claude
+      - run: shellcheck -S warning session/berth-session session/gh session/test.sh test/e2e/run.sh test/e2e/claude test/e2e/gh deploy/helm/test.sh
       - run: session/test.sh
 
   helm:
@@ -38,10 +38,17 @@ jobs:
         run: |
           curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz \
             | tar -xz -C /usr/local/bin kubeconform
-      - run: helm lint deploy/helm/berth -f deploy/helm/berth/ci/test-values.yaml
+      - run: |
+          for values in deploy/helm/berth/ci/*.yaml; do
+            helm lint deploy/helm/berth -f "$values" || exit
+          done
+      - run: deploy/helm/test.sh
       - name: Validate the manifests
         run: |
-          helm template berth deploy/helm/berth -f deploy/helm/berth/ci/test-values.yaml > "$RUNNER_TEMP/berth.yaml"
+          for values in deploy/helm/berth/ci/*.yaml; do
+            echo ---
+            helm template berth deploy/helm/berth -f "$values" || exit
+          done > "$RUNNER_TEMP/berth.yaml"
           # It downloads schemas, which fails now and then.
           for _ in 1 2 3; do
             kubeconform -strict -summary "$RUNNER_TEMP/berth.yaml" && exit

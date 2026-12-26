@@ -1,6 +1,6 @@
 #!/bin/bash
 # Installs the chart in a throwaway kind cluster and drives berth over MCP.
-# Needs docker, kind, kubectl, helm, jq, and a berth:e2e image.
+# Needs docker, kind, kubectl, helm, jq, openssl, and a berth:e2e image.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 cluster="berth-e2e"
@@ -25,16 +25,18 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 k() { kubectl -n berth "$@"; }
 
 eventually() {
-    for _ in $(seq 60); do
+    for _ in $(seq "${tries:-60}"); do
         "$@" >/dev/null 2>&1 && return
         sleep 1
     done
     fail "timed out: $*"
 }
 
+on_node() { docker exec $cluster-control-plane "$@"; }
+
 # From the node: a port-forward can drop in the middle of the test.
 call() {
-    docker exec $cluster-control-plane curl -fsS "http://$berth/mcp" \
+    on_node curl -fsS "http://$berth/mcp" \
         -H "Authorization: Bearer e2e" -H "Content-Type: application/json" \
         -H "Accept: application/json, text/event-stream" -H "MCP-Protocol-Version: 2025-06-18" \
         -d "$(jq -n --arg tool "$1" --argjson args "$2" \
@@ -78,7 +80,7 @@ V
 # first session is what uses the login volume.
 k rollout status deploy/berth --timeout 60s
 berth=$(k get svc berth -o jsonpath='{.spec.clusterIP}'):8080
-eventually docker exec $cluster-control-plane curl -fsS "http://$berth/healthz"
+eventually on_node curl -fsS "http://$berth/healthz"
 
 step "a repository that isn't allowed is refused"
 [ "$(call start_session '{"repo":"other/x"}' | jq .isError)" = true ] || fail "was allowed"
@@ -116,4 +118,65 @@ id=$(call start_session '{"repo":"me/app"}' | jq -r .structuredContent.id)
 eventually state_is connected
 stops "{\"id\":\"$id\"}" || fail "refused a clean session"
 eventually gone statefulset "$id"
+eventually gone pvc "home-$id-0"
+
+step "switch to a GitHub App"
+openssl genrsa -out "$work/key.pem" 2048 2>/dev/null
+k create secret generic github-app --from-file=private-key.pem="$work/key.pem"
+k create configmap github --from-file=test/e2e/github.py
+k create -f - <<Y
+apiVersion: v1
+kind: Pod
+metadata: { name: github, labels: { app: github } }
+spec:
+  containers:
+    - name: github
+      image: python:3-alpine
+      command: [python, /src/github.py]
+      volumeMounts: [{ name: src, mountPath: /src }]
+      readinessProbe: { httpGet: { path: /revoked, port: 8080 } }
+  volumes: [{ name: src, configMap: { name: github } }]
+Y
+k expose pod github --port 80 --target-port 8080
+k wait --for=condition=Ready pod/github --timeout 120s
+helm upgrade berth deploy/helm/berth -n berth --reuse-values \
+    --set session.github.existingSecret= --set session.github.app.clientId=e2e \
+    --set session.github.app.existingSecret=github-app --set session.github.app.apiUrl=http://github
+k rollout status deploy/berth --timeout 60s
+eventually on_node curl -fsS "http://$berth/healthz"
+berth_can() { kubectl auth can-i "$1" secrets -n berth --as system:serviceaccount:berth:berth; }
+berth_can update || fail "can't renew tokens"
+for verb in get list watch patch delete; do
+    if berth_can $verb; then fail "may $verb Secrets"; fi
+done
+
+step "a repository without the App gets no session"
+answer=$(call start_session '{"repo":"me/other"}')
+grep -q "not installed on me/other" <<<"$answer" || fail "unexpected: $answer"
+[ -z "$(k get statefulsets -o name)" ] || fail "left something behind"
+
+step "git and gh use the token of the session"
+answer=$(call start_session '{"repo":"me/app","access":"read"}')
+[ "$(jq -r .structuredContent.access <<<"$answer")" = read ] || fail "unexpected: $answer"
+id=$(jq -r .structuredContent.id <<<"$answer")
+eventually state_is connected
+in_pod '[ "$(gh)" = ghs_1 ]' || fail "gh has no token"
+git_token() { in_pod 'printf "protocol=https\nhost=github.com\n\n" | git credential fill | sed -n s/^password=//p'; }
+[ "$(git_token)" = ghs_1 ] || fail "git has no token"
+in_pod '! env | grep ghs_' || fail "the token is in the environment"
+
+step "a restarted berth renews it in the running pod"
+k rollout restart deploy/berth
+k rollout status deploy/berth --timeout 60s
+eventually on_node curl -fsS "http://$berth/healthz"
+# The kubelet takes up to a minute or two.
+tries=180 eventually in_pod '[ "$(gh)" = ghs_2 ]'
+[ "$(git_token)" = ghs_2 ] || fail "git still has the old token"
+
+step "stop revokes the token and removes its Secret"
+stops "{\"id\":\"$id\"}" || fail "refused a clean session"
+on_node curl -fsS "http://$(k get svc github -o jsonpath='{.spec.clusterIP}')/revoked" | grep -q ghs_2 || fail "not revoked"
+eventually gone statefulset "$id"
+eventually gone secret "$id-github"
+if k logs deploy/berth | grep ghs_; then fail "a token is in berth's log"; fi
 echo "all good"

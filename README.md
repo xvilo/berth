@@ -27,7 +27,7 @@ berth is not made or endorsed by Anthropic.
 
 | Tool | |
 |---|---|
-| `start_session(repo, branch?)` | Starts a session, or returns the one there already is for that repository and branch |
+| `start_session(repo, branch?, access?)` | Starts a session, or returns the one there already is for that repository and branch. With a [GitHub App](#a-github-app-instead-of-a-token), `access` can be `read` |
 | `list_sessions()` | |
 | `session_status(id)` | State, link, work that isn't on GitHub yet, last log lines |
 | `stop_session(id, discard_work?)` | Deletes pod and checkout. Refuses while there is work that isn't on GitHub, unless `discard_work` is set |
@@ -66,7 +66,9 @@ Leave out `--wait` if your storage class binds volumes on first use: the login
 volume stays pending until the first session.
 
 The GitHub token is best a fine-grained one with read and write access to
-contents, pull requests, issues and workflows of just those repositories.
+contents, pull requests, issues and workflows of just those repositories. Every
+session gets this same token. If you'd rather give each session its own, use a
+GitHub App.
 
 Then tell your Claude Code about it:
 
@@ -86,6 +88,56 @@ kubectl -n berth exec -it <session>-0 -- claude auth login
 
 All sessions use that login. When it expires after some weeks, do it again in
 any session's pod.
+
+### A GitHub App instead of a token
+
+With a GitHub App, berth makes a token for each session that only works for
+that session's repository. GitHub ends such a token after an hour. berth
+renews it while the session runs and revokes it when the session stops.
+
+1. [Create the App](https://github.com/settings/apps/new?url=https%3A%2F%2Fgithub.com%2Fxvilo%2Fberth&public=false&webhook_active=false&metadata=read&contents=write&pull_requests=write&issues=write&workflows=write&actions=read&checks=read&statuses=read).
+   The link fills in the permissions; you choose a name, and can change the
+   rest. For an App that belongs to an organization, put
+   `organizations/<name>/` before `settings` in the link.
+2. On the App's page, note the client ID and generate a private key. Your
+   browser downloads it as a `.pem` file.
+3. Choose "Install App" and pick the repositories. A private App can only be
+   installed on the account that owns it. For repositories of another owner,
+   make the App public and install it there too, or give them a
+   `githubTokenSecret` in a [rule](#rules-per-repository).
+4. Give berth the key, and delete the downloaded file:
+
+   ```sh
+   kubectl -n berth create secret generic github-app --from-file=private-key.pem=<file>.pem
+   ```
+
+5. Set this in place of `session.github.existingSecret`:
+
+   ```yaml
+   session:
+     github:
+       app:
+         clientId: Iv23...
+         existingSecret: github-app
+   ```
+
+The repository still has to be in `allowedRepos`. If the App isn't installed on
+it, `start_session` says so and starts nothing.
+
+- A session may do what the App may do. One started with `access: read` can
+  only read the code, and can't open issues or pull requests.
+- Commits have the name and email from `session.git`. Pull requests and
+  comments come from the App's bot account.
+- `git` and `gh` read the current token each time they run. Other tools can
+  read it from the file in `$BERTH_GITHUB_TOKEN_FILE`. There is no `GH_TOKEN`.
+- The token can't read other private repositories, such as submodules.
+- Images of your own need a `berth-session` base image from the same version as
+  berth, or later.
+- berth reads the private key when it starts, so restart it after you replace
+  the key.
+- Running sessions keep the kind of login they started with. Stop those that
+  use the App before you go back to a fixed token, because their token is no
+  longer renewed then.
 
 ### Clusters with amd64 and arm64 nodes
 
@@ -123,6 +175,13 @@ for languages and tools, which it installs into the session's volume.
   exceptions.
 - berth's Role covers its own namespace only. It can't read Secrets, but can
   start pods that use them, so give berth a namespace of its own.
+- A GitHub App adds two things. berth may create and overwrite Secrets in its
+  namespace, all of them, because a Role can't limit that to the ones berth
+  makes. And berth's pod holds the App's private key, which gives access to
+  every repository the App is installed on. Sessions don't get that key, and
+  berth puts no token in its answers or its log.
+- When berth restarts it no longer knows the tokens it made before. Every
+  session gets a new one, and the old ones end by themselves within the hour.
 
 ## What this depends on
 
@@ -138,5 +197,6 @@ a later version may change that. All of it is in
 ```sh
 cargo test            # berth, against an in-memory Kubernetes API
 session/test.sh       # the session script, against a local git repository
+deploy/helm/test.sh   # what the chart renders
 docker build -t berth:e2e . && test/e2e/run.sh   # all of it, in a kind cluster
 ```
