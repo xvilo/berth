@@ -48,7 +48,9 @@ version=$(inside 'claude --version' | cut -d' ' -f1)
 echo "$version"
 
 step "and its skills"
-inside 'claude plugin list' | grep -q document-skills@ || fail "no plugin"
+# Not in a pipe: docker exec fails when grep stops reading.
+plugins=$(inside 'claude plugin list')
+grep -q document-skills@ <<<"$plugins" || fail "no plugin: $plugins"
 inside '[ -s ~/.claude/skills/pdf/SKILL.md ]' || fail "no skill"
 
 step "a restart keeps it"
