@@ -81,13 +81,15 @@ step "install"
 kubectl create namespace berth
 k create secret generic berth-auth --from-literal=token=e2e
 k create secret generic github --from-literal=token=unused
+k create secret generic gitlab --from-literal=token=glpat_e2e
 helm install berth deploy/helm/berth -n berth -f - <<V
 image: { repository: berth, tag: e2e }
 auth: { existingSecret: berth-auth }
-allowedRepos: [me/*]
+allowedRepos: [me/*, gitlab.test/group/**]
 session:
   image: { repository: berth-session, tag: e2e }
   github: { existingSecret: github }
+  gitHosts: { gitlab.test: { type: gitlab, existingSecret: gitlab } }
   volume: { size: 100Mi }
   resources: { requests: { memory: 32Mi } }
   skills:
@@ -227,6 +229,21 @@ metric_is 'berth_session_stops_total{outcome="discarded"}' 2 || fail "missed the
 metric_is 'berth_session_stops_total{outcome="stopped"}' 1 || fail "missed the clean stop"
 eventually gone pvc "home-$id-0"
 
+git_token() { in_pod "printf 'protocol=https\nhost=${1:-github.com}\n\n' | GIT_TERMINAL_PROMPT=0 git credential fill 2>/dev/null | sed -n s/^password=//p"; }
+
+step "a session on GitLab has the token of GitLab, and no other"
+answer=$(call start_session '{"repo":"https://gitlab.test/group/sub/app"}')
+[ "$(jq -r .structuredContent.repo <<<"$answer")" = gitlab.test/group/sub/app ] || fail "unexpected: $answer"
+id=$(jq -r .structuredContent.id <<<"$answer")
+eventually state_is connected
+in_pod '[ "$GITLAB_HOST $GITLAB_TOKEN ${GH_TOKEN:-none}" = "gitlab.test glpat_e2e none" ]' || fail "wrong tokens"
+[ "$(git_token gitlab.test)" = glpat_e2e ] || fail "git has no token"
+[ -z "$(git_token)" ] || fail "git has a token for github.com"
+stops "{\"id\":\"$id\"}" || fail "refused a clean session"
+answer=$(call start_session '{"repo":"other.test/group/app"}')
+grep -q "it knows github.com, gitlab.test" <<<"$answer" || fail "unexpected: $answer"
+eventually gone pvc "home-$id-0"
+
 step "switch to a GitHub App"
 openssl genrsa -out "$work/key.pem" 2048 2>/dev/null
 k create secret generic github-app --from-file=private-key.pem="$work/key.pem"
@@ -248,7 +265,11 @@ k expose pod github --port 80 --target-port 8080
 k wait --for=condition=Ready pod/github --timeout 120s
 helm upgrade berth deploy/helm/berth -n berth --reuse-values \
     --set session.github.existingSecret= --set session.github.app.clientId=e2e \
-    --set session.github.app.existingSecret=github-app --set session.github.app.apiUrl=http://github
+    --set session.github.app.existingSecret=github-app --set session.github.app.apiUrl=http://github \
+    --set 'allowedRepos={me/*,gitlab.test/group/**,github.test/me/*}' \
+    --set 'session.gitHosts.github\.test.type=github' --set 'session.gitHosts.github\.test.app.clientId=e2e' \
+    --set 'session.gitHosts.github\.test.app.existingSecret=github-app' \
+    --set 'session.gitHosts.github\.test.app.apiUrl=http://github'
 k rollout status deploy/berth --timeout 60s
 eventually on_node curl -fsS "http://$berth/healthz"
 berth_can() { kubectl auth can-i "$1" secrets -n berth --as system:serviceaccount:berth:berth; }
@@ -268,7 +289,6 @@ answer=$(call start_session '{"repo":"me/app","access":"read"}')
 id=$(jq -r .structuredContent.id <<<"$answer")
 eventually state_is connected
 in_pod '[ "$(gh)" = ghs_1 ]' || fail "gh has no token"
-git_token() { in_pod 'printf "protocol=https\nhost=github.com\n\n" | git credential fill | sed -n s/^password=//p'; }
 [ "$(git_token)" = ghs_1 ] || fail "git has no token"
 in_pod '! env | grep ghs_' || fail "the token is in the environment"
 
@@ -285,5 +305,12 @@ stops "{\"id\":\"$id\"}" || fail "refused a clean session"
 on_node curl -fsS "http://$(k get svc github -o jsonpath='{.spec.clusterIP}')/revoked" | grep -q ghs_2 || fail "not revoked"
 eventually gone statefulset "$id"
 eventually gone secret "$id-github"
+
+step "an App on GitHub Enterprise"
+id=$(call start_session '{"repo":"github.test/me/app"}' | jq -r .structuredContent.id)
+eventually state_is connected
+in_pod '[ "$(gh) $GH_HOST" = "ghs_3 github.test" ]' || fail "gh has no token"
+[ "$(git_token github.test)" = ghs_3 ] || fail "git has no token"
+stops "{\"id\":\"$id\"}" || fail "refused a clean session"
 if k logs deploy/berth | grep ghs_; then fail "a token is in berth's log"; fi
 echo "all good"

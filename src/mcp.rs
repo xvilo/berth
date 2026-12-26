@@ -71,12 +71,15 @@ struct Berth(Arc<Sessions>);
 
 #[derive(Deserialize, JsonSchema)]
 struct Start {
-    /// GitHub repository, as owner/name.
+    /// Repository, as owner/name on github.com. For one on another host, such
+    /// as gitlab.com or a company's own GitHub or GitLab, its URL or
+    /// host/group/name.
     repo: String,
     /// Branch to check out; made from the default branch if it doesn't exist.
     /// Leave out for the default branch.
     branch: Option<String>,
-    /// "write", or "read" for a session that can't change anything on GitHub.
+    /// "write", or "read" for a session that can't change anything
+    /// in the repository; only berth's GitHub Apps can give that.
     #[serde(default)]
     access: Access,
 }
@@ -91,7 +94,7 @@ struct Id {
 struct Stop {
     /// Session id, as the other tools return it.
     id: String,
-    /// Remove the session even if it has work that isn't on GitHub. Only
+    /// Remove the session even if it has work that isn't pushed. Only
     /// after the user agreed to lose that work.
     #[serde(default)]
     discard_work: bool,
@@ -135,7 +138,7 @@ impl Berth {
 #[tool_router]
 impl Berth {
     #[tool(
-        description = "Start a Claude Code session for a GitHub repository in its own pod. Returns \
+        description = "Start a Claude Code session for a git repository in its own pod. Returns \
                        at once; the first start takes a few minutes. The session then shows up by \
                        itself in the user's Claude app and on claude.ai/code. If there already is \
                        one for this repository and branch, that one is returned, with the access \
@@ -170,7 +173,7 @@ impl Berth {
     #[tool(
         description = "State of one session: starting, waiting_for_login (the user has to sign in \
                        to Claude in the pod), connected, failed or stopping, with its link, work \
-                       that isn't on GitHub yet, the last log lines, and its Docker engine if it has \
+                       that isn't pushed yet, the last log lines, and its Docker engine if it has \
                        one.",
         annotations(read_only_hint = true)
     )]
@@ -184,7 +187,7 @@ impl Berth {
 
     #[tool(
         description = "Stop a session and delete its pod and checkout. Refuses while there is work \
-                       that isn't on GitHub.",
+                       that isn't pushed.",
         annotations(destructive_hint = true)
     )]
     async fn stop_session(
@@ -225,7 +228,7 @@ impl ServerHandler for Berth {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("berth", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "berth runs Claude Code sessions, each in its own pod with one GitHub repository. \
+                "berth runs Claude Code sessions, each in its own pod with one git repository. \
                  The user opens them from the Claude app or claude.ai/code.",
             )
     }
@@ -420,10 +423,7 @@ session:
             (json!({ "repo": "evil/x" }), "allowedRepos"),
             (json!({ "repo": "harbor" }), "owner/name"),
             (json!({ "repo": "octo/a", "branch": "-x" }), "valid branch"),
-            (
-                json!({ "repo": "octo/a", "access": "read" }),
-                "fixed GitHub token",
-            ),
+            (json!({ "repo": "octo/a", "access": "read" }), "fixed token"),
         ] {
             let answer = call(&fake, "start_session", arguments).await;
             assert_eq!(answer["isError"], true);

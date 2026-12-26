@@ -222,6 +222,59 @@ check "gh fails without the token file" not in_app "$here/gh" pr list
 check "gh keeps a fixed token" test "$(run BERTH_GH="$dir/bin/gh" "$here/gh" pr list)" = "token t"
 kill $app 2>/dev/null
 
+setup elsewhere
+login
+host=git.example.test:8443
+elsewhere() {
+    run GH_TOKEN= GIT_TERMINAL_PROMPT=0 BERTH_CLONE_URL= BERTH_REPO=group/sub/harbor \
+        BERTH_GIT_HOST=$host BERTH_GH="$dir/bin/gh" "$@"
+}
+on_gitlab() { elsewhere BERTH_GIT_TOKEN_VAR=GITLAB_TOKEN GITLAB_TOKEN=glpat_one "$@"; }
+elsewhere_login() { "$1" git credential fill <<<"protocol=https"$'\n'"host=$2"$'\n'; }
+# Only the right address leads to the repository.
+run git config --global "url.$dir/origin.git.insteadOf" "https://$host/group/sub/harbor.git"
+launch="exec" on_gitlab "$here/berth-session" run >"$dir/log" 2>&1 &
+elsewhere=$!
+check "connects with a repository on another host" eventually state_is connected
+check "git logs in there" grep -qx "password=glpat_one" <(elsewhere_login on_gitlab $host)
+check "github.com doesn't get that token" not grep -q glpat <(elsewhere_login on_gitlab github.com)
+check "nor does the same host on another port" not grep -q glpat <(elsewhere_login on_gitlab git.example.test)
+check "the token isn't kept in git's config" not grep -q glpat "$dir/home/.gitconfig"
+check "gh has no part in it" not grep -q "^gh " "$dir/calls"
+glab_config="$dir/home/.config/glab-cli/config.yml"
+check "glab knows that host and no other" test "$(cat "$glab_config")" = "hosts:
+    $host:
+        api_protocol: https
+        git_protocol: https"
+check "only the session can read what glab keeps" test "$(stat -c %a "$glab_config")" = 600
+check "the token isn't in there" not grep -q glpat "$glab_config"
+kill $elsewhere
+check "stops there too" eventually bash -c "! kill -0 $elsewhere 2>/dev/null"
+echo mine >"$glab_config"
+launch="exec" on_gitlab "$here/berth-session" run >"$dir/log2" 2>&1 &
+elsewhere=$!
+check "starts there again" eventually grep -q "claude.ai/code" "$dir/log2"
+check "keeps glab's config of last time" test "$(cat "$glab_config")" = mine
+kill $elsewhere
+
+setup enterprise
+login
+host=git.example.test
+echo ghs_company >"$dir/token"
+on_enterprise() { elsewhere BERTH_GIT_TOKEN_VAR=GH_ENTERPRISE_TOKEN BERTH_GITHUB_TOKEN_FILE="$dir/token" "$@"; }
+cat >"$dir/bin/gh" <<'S'
+#!/bin/bash
+echo "${GH_TOKEN:-none} ${GH_ENTERPRISE_TOKEN:-none}"
+S
+run git config --global "url.$dir/origin.git.insteadOf" "https://$host/group/sub/harbor.git"
+launch="exec" on_enterprise "$here/berth-session" run >"$dir/log" 2>&1 &
+enterprise=$!
+check "connects with GitHub Enterprise" eventually state_is connected
+check "git logs in there with an App too" grep -qx "password=ghs_company" <(elsewhere_login on_enterprise $host)
+check "gh gets the token for that host only" test "$(on_enterprise "$here/gh")" = "none ghs_company"
+check "glab has no part in it" test ! -e "$dir/home/.config/glab-cli"
+kill $enterprise
+
 setup unreachable
 rm -rf "$dir/origin.git"
 session run >"$dir/log" 2>&1
@@ -482,7 +535,8 @@ $((port + 2)) tcp
 eventually listens $slow
 check "an answer may come long after the question" test "$(echo question | socat -t5 - TCP:127.0.0.1:$slow)" = late
 check "a port that is in use is left alone" says "TCP:127.0.0.1:$((port + 2))" mine
-check "and the log says so, once" eventually test "$(grep -c "forward port $((port + 2))" "$dir/log")" = 1
+told_once() { [ "$(grep -c "forward port $((port + 2))" "$dir/log")" = 1 ]; }
+check "and the log says so, once" eventually told_once
 taken6() { for _ in $(seq 30); do ! listens6 "$1" || return 0; sleep 0.1; done; return 1; }
 check "nor is half of it taken" not taken6 $((port + 2))
 kill $mine

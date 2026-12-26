@@ -27,7 +27,7 @@ rules:
   - apiGroups: [""]
     resources: [persistentvolumeclaims]
     verbs: [get]
-  {{- if include "berth.usesApp" . }}
+  {{- if or (include "berth.usesApp" .) (include "berth.hostApps" . | fromJson) }}
   # The GitHub token of each session. "patch" is left out on purpose: its
   # answer holds the whole Secret, so it can read any of them.
   - apiGroups: [""]

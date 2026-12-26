@@ -2,7 +2,7 @@
 # berth-session run     the pod's main process: clone, wait for a login, serve Remote Control
 # berth-session ready   succeeds while Remote Control is connected
 # berth-session status  what berth asks before it reports on or removes a session, as JSON
-# berth-session credential get   git's login on GitHub, from the token file
+# berth-session credential get   git's login on the host of the repository
 set -euo pipefail
 
 run_dir=${BERTH_RUN_DIR:-/tmp/berth}
@@ -10,6 +10,7 @@ retry=${BERTH_RETRY_SECONDS:-10}
 name=${BERTH_REPO##*/}
 checkout="$HOME/src/$name"
 ports=
+git_host=${BERTH_GIT_HOST:-github.com}
 
 say() { echo "berth: $*"; }
 
@@ -21,8 +22,8 @@ set_state() {
 state() { cat "$run_dir/state" 2>/dev/null || echo starting; }
 
 set_up_git() {
-    local helper=credential.https://github.com.helper
-    if [ -n "${BERTH_GITHUB_TOKEN_FILE:-}" ]; then
+    local helper=credential.https://$git_host.helper
+    if [ -n "${BERTH_GITHUB_TOKEN_FILE:-}" ] || [ "$git_host" != github.com ]; then
         # The empty one drops helpers from other config files.
         git config --global --replace-all "$helper" ""
         git config --global --add "$helper" "!berth-session credential"
@@ -33,10 +34,26 @@ set_up_git() {
     [ -z "${BERTH_GIT_USER_EMAIL:-}" ] || git config --global user.email "$BERTH_GIT_USER_EMAIL"
 }
 
+# glab sends GITLAB_TOKEN to every host in its config, and the one it makes itself
+# has gitlab.com. Without the host in there, it says that it isn't logged in.
+set_up_glab() {
+    local config="$HOME/.config/glab-cli/config.yml"
+    [ "${BERTH_GIT_TOKEN_VAR:-}" = GITLAB_TOKEN ] && [ ! -e "$config" ] || return 0
+    mkdir -p "${config%/*}"
+    # It refuses a file that others can read.
+    (umask 077 && printf 'hosts:\n    %s:\n        api_protocol: https\n        git_protocol: https\n' "$git_host" >"$config")
+}
+
 credential() {
     [ "$1" = get ] || return 0
-    local token
-    token=$(<"$BERTH_GITHUB_TOKEN_FILE") || return
+    local token token_var=${BERTH_GIT_TOKEN_VAR:-GH_TOKEN}
+    if [ -n "${BERTH_GITHUB_TOKEN_FILE:-}" ]; then
+        token=$(<"$BERTH_GITHUB_TOKEN_FILE") || return
+    else
+        token=${!token_var}
+    fi
+    # GitHub wants this name for an App. With other tokens any name will do,
+    # also on GitLab.
     printf 'username=x-access-token\npassword=%s\n' "$token"
 }
 
@@ -46,7 +63,7 @@ clone() {
     rm -rf "$partial"
     mkdir -p "$HOME/src"
     say "cloning $BERTH_REPO"
-    git clone "${BERTH_CLONE_URL:-https://github.com/$BERTH_REPO.git}" "$partial"
+    git clone "${BERTH_CLONE_URL:-https://$git_host/$BERTH_REPO.git}" "$partial"
     if [ -n "${BERTH_BRANCH:-}" ]; then
         git -C "$partial" checkout "$BERTH_BRANCH" -- 2>/dev/null ||
             git -C "$partial" checkout -b "$BERTH_BRANCH"
@@ -293,6 +310,7 @@ run() {
     fi
 
     set_up_git
+    set_up_glab
     clone
     install_claude
     answer_prompts
@@ -315,7 +333,7 @@ run() {
     done
 }
 
-# One line for each place that holds work GitHub doesn't have.
+# One line for each place that holds work that isn't pushed.
 unsaved() {
     [ -d "$checkout" ] || return 0
     local trees tree said changes unread commits stashes

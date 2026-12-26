@@ -1,2 +1,2 @@
 #!/bin/bash
-echo "${GH_TOKEN:-none}"
+echo "${GH_ENTERPRISE_TOKEN:-${GH_TOKEN:-none}}"

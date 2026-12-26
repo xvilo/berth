@@ -33,6 +33,8 @@ struct Inner {
     revoking_fails: bool,
     minted: Vec<Value>,
     revoked: Vec<String>,
+    /// The API version of the last request.
+    version: Option<String>,
 }
 
 impl FakeGitHub {
@@ -48,6 +50,7 @@ impl FakeGitHub {
                 revoking_fails: false,
                 minted: Vec::new(),
                 revoked: Vec::new(),
+                version: None,
             })),
         };
         let router = Router::new()
@@ -75,6 +78,10 @@ impl FakeGitHub {
     /// What was asked for each token, which are named `ghs_0`, `ghs_1` and so on.
     pub fn minted(&self) -> Vec<Value> {
         self.inner.lock().unwrap().minted.clone()
+    }
+
+    pub fn version(&self) -> Option<String> {
+        self.inner.lock().unwrap().version.clone()
     }
 
     pub fn revoked(&self) -> Vec<String> {
@@ -154,6 +161,8 @@ async fn mint(
         return message(StatusCode::UNAUTHORIZED, "Bad credentials");
     }
     let mut inner = fake.inner.lock().unwrap();
+    let version = headers.get("x-github-api-version");
+    inner.version = version.map(|version| version.to_str().unwrap().to_owned());
     let repo = inner.installed[id].clone();
     if request["repositories"] != json!([repo.split_once('/').unwrap().1]) {
         return message(StatusCode::UNPROCESSABLE_ENTITY, "no such repository");
