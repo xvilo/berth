@@ -47,6 +47,9 @@ stops() {
     [ "$(jq '.isError == true' <<<"$answer")" = false ] || { echo "$answer"; return 1; }
 }
 state() { call session_status "{\"id\":\"$id\"}" | jq -r .structuredContent.state; }
+metric_is() {
+    docker exec $cluster-control-plane curl -fsS "http://$metrics/metrics" | grep -Fx "$1 $2" >/dev/null
+}
 state_is() { [ "$(state)" = "$1" ]; }
 gone() { ! k get "$1" "$2"; }
 in_pod() { k exec "$id-0" -- bash -c "$1"; }
@@ -73,12 +76,15 @@ session:
   volume: { size: 100Mi }
   resources: { requests: { memory: 32Mi } }
 login: { accessMode: ReadWriteOnce, size: 10Mi }
+metrics: { enabled: true }
 V
 # Not helm --wait: kind's volumes bind when a pod first uses them, and the
 # first session is what uses the login volume.
 k rollout status deploy/berth --timeout 60s
 berth=$(k get svc berth -o jsonpath='{.spec.clusterIP}'):8080
+metrics=$(k get svc berth-metrics -o jsonpath='{.spec.clusterIP}'):9090
 eventually docker exec $cluster-control-plane curl -fsS "http://$berth/healthz"
+eventually metric_is berth_sessions_readable 1
 
 step "a repository that isn't allowed is refused"
 [ "$(call start_session '{"repo":"other/x"}' | jq .isError)" = true ] || fail "was allowed"
@@ -86,6 +92,7 @@ step "a repository that isn't allowed is refused"
 step "a session starts, waits for the login, then connects"
 id=$(call start_session '{"repo":"me/app"}' | jq -r .structuredContent.id)
 eventually state_is waiting_for_login
+eventually metric_is 'berth_sessions{state="waiting_for_login"}' 1
 in_pod 'echo "{\"claudeAiOauth\":{\"accountUuid\":\"a\",\"organizationUuid\":\"o\"}}" >/login/.credentials.json'
 eventually state_is connected
 k wait --for=condition=Ready "pod/$id-0" --timeout 30s
@@ -94,6 +101,7 @@ step "the pod has no way into the cluster"
 in_pod '! [ -e /var/run/secrets/kubernetes.io ]' || fail "has a service account token"
 in_pod '! timeout 3 bash -c "</dev/tcp/10.96.0.1/443"' || fail "reaches the Kubernetes API"
 in_pod "! timeout 3 bash -c '</dev/tcp/${berth/://}'" || fail "reaches berth"
+in_pod "! timeout 3 bash -c '</dev/tcp/${metrics/://}'" || fail "reaches the metrics"
 in_pod 'timeout 10 bash -c "</dev/tcp/github.com/443"' || fail "can't reach GitHub"
 
 step "work survives a restart and holds up a stop"
@@ -116,4 +124,12 @@ id=$(call start_session '{"repo":"me/app"}' | jq -r .structuredContent.id)
 eventually state_is connected
 stops "{\"id\":\"$id\"}" || fail "refused a clean session"
 eventually gone statefulset "$id"
+
+step "the statistics say what happened"
+eventually metric_is 'berth_sessions{state="connected"}' 0
+metric_is 'berth_session_starts_total{outcome="not_allowed"}' 1 || fail "missed the refused start"
+metric_is 'berth_session_starts_total{outcome="started"}' 2 || fail "missed a start"
+metric_is 'berth_session_stops_total{outcome="unsaved_work"}' 1 || fail "missed the refused stop"
+metric_is 'berth_session_stops_total{outcome="discarded"}' 1 || fail "missed the forced stop"
+metric_is 'berth_session_stops_total{outcome="stopped"}' 1 || fail "missed the clean stop"
 echo "all good"

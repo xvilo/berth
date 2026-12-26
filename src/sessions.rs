@@ -12,7 +12,11 @@ use tokio::sync::Mutex;
 
 use crate::config::Config;
 use crate::manifests::{BRANCH, CONTAINER, MANAGED_BY, REPO, SELECTOR, stateful_set};
+use crate::metrics::Metrics;
 use crate::session::{Branch, InvalidName, Repo, session_id};
+
+mod observe;
+pub(crate) use observe::Seen;
 
 const LOG_LINES: i64 = 20;
 const EXEC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -100,6 +104,7 @@ pub struct Sessions {
     namespace: String,
     inside: Arc<dyn Inside>,
     starting: Mutex<()>,
+    metrics: Metrics,
 }
 
 impl Sessions {
@@ -111,7 +116,16 @@ impl Sessions {
             namespace: namespace.to_owned(),
             inside,
             starting: Mutex::new(()),
+            metrics: Metrics::default(),
         }
+    }
+
+    pub(crate) fn metrics(&self) -> &Metrics {
+        &self.metrics
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.config.max_sessions
     }
 
     pub async fn start(&self, repo: &Repo, branch: Option<&Branch>) -> Result<Session, Error> {
@@ -127,6 +141,7 @@ impl Sessions {
             return if session.state == State::Stopping {
                 Err(Error::StillStopping(id))
             } else {
+                self.metrics.found_existing();
                 Ok(session)
             };
         }
@@ -146,6 +161,7 @@ impl Sessions {
 
         let set = stateful_set(&id, repo, branch, &self.config.session_for(repo));
         let set = self.sets().create(&PostParams::default(), &set).await?;
+        self.metrics.started(&id);
         tracing::info!(%id, %repo, "session started");
         Ok(describe(&set, None))
     }
@@ -213,6 +229,7 @@ impl Sessions {
             }
         }
         self.sets().delete(id, &DeleteParams::foreground()).await?;
+        self.metrics.stopped(id, discard_work);
         tracing::info!(%id, discard_work, "session stopped");
         Ok(())
     }

@@ -43,9 +43,17 @@ spec:
                 secretKeyRef:
                   name: {{ required "auth.existingSecret is needed" .Values.auth.existingSecret }}
                   key: {{ .Values.auth.key }}
+            {{- if .Values.metrics.enabled }}
+            - name: BERTH_METRICS_LISTEN
+              value: "0.0.0.0:{{ .Values.metrics.port }}"
+            {{- end }}
           ports:
             - name: http
               containerPort: 8080
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /healthz
