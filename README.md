@@ -87,6 +87,12 @@ kubectl -n berth exec -it <session>-0 -- claude auth login
 All sessions use that login. When it expires after some weeks, do it again in
 any session's pod.
 
+### Clusters with amd64 and arm64 nodes
+
+Claude Code is installed into each session's volume, for the architecture it
+first started on. Keep sessions on one with
+`session.nodeSelector: { kubernetes.io/arch: amd64 }`.
+
 ## Rules per repository
 
 ```yaml

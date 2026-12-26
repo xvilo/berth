@@ -39,7 +39,15 @@ jobs:
           curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz \
             | tar -xz -C /usr/local/bin kubeconform
       - run: helm lint deploy/helm/berth -f deploy/helm/berth/ci/test-values.yaml
-      - run: helm template berth deploy/helm/berth -f deploy/helm/berth/ci/test-values.yaml | kubeconform -strict -summary
+      - name: Validate the manifests
+        run: |
+          helm template berth deploy/helm/berth -f deploy/helm/berth/ci/test-values.yaml > "$RUNNER_TEMP/berth.yaml"
+          # It downloads schemas, which fails now and then.
+          for _ in 1 2 3; do
+            kubeconform -strict -summary "$RUNNER_TEMP/berth.yaml" && exit
+            sleep 5
+          done
+          exit 1
 
   e2e:
     runs-on: ubuntu-latest
@@ -48,8 +56,8 @@ jobs:
       - uses: azure/setup-helm@v4
       - name: Install kind
         run: |
-          curl -fsSL -o /usr/local/bin/kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
-          chmod +x /usr/local/bin/kind
+          curl -fsSL -o "$RUNNER_TEMP/kind" https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          sudo install "$RUNNER_TEMP/kind" /usr/local/bin/kind
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
         with:
