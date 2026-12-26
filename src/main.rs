@@ -42,7 +42,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.token.is_empty() {
         return Err("BERTH_TOKEN is empty".into());
     }
-    let config = Config::parse(&std::fs::read_to_string(&args.config)?)?;
+    let config = Config::parse(&std::fs::read_to_string(&args.config)?);
+    // As text: main shows what else it returns the way it looks in the code.
+    let config = config.map_err(|err| err.to_string())?;
     let client = kube::Client::try_default().await?;
     let namespace = args
         .namespace

@@ -85,7 +85,7 @@ k create secret generic gitlab --from-literal=token=glpat_e2e
 helm install berth deploy/helm/berth -n berth -f - <<V
 image: { repository: berth, tag: e2e }
 auth: { existingSecret: berth-auth }
-allowedRepos: [me/*, gitlab.test/group/**, github.test/me/*]
+allowedRepos: [me/*, gitlab.test/group/**]
 session:
   image: { repository: berth-session, tag: e2e }
   github: { existingSecret: github }
@@ -266,6 +266,7 @@ k wait --for=condition=Ready pod/github --timeout 120s
 helm upgrade berth deploy/helm/berth -n berth --reuse-values \
     --set session.github.existingSecret= --set session.github.app.clientId=e2e \
     --set session.github.app.existingSecret=github-app --set session.github.app.apiUrl=http://github \
+    --set 'allowedRepos={me/*,gitlab.test/group/**,github.test/me/*}' \
     --set 'session.gitHosts.github\.test.type=github' --set 'session.gitHosts.github\.test.app.clientId=e2e' \
     --set 'session.gitHosts.github\.test.app.existingSecret=github-app' \
     --set 'session.gitHosts.github\.test.app.apiUrl=http://github'
