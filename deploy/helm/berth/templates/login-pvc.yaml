@@ -1,0 +1,17 @@
+{{- if not .Values.login.existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "berth.loginClaim" . }}
+  labels: {{- include "berth.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [{{ .Values.login.accessMode }}]
+  {{- with .Values.login.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.login.size }}
+{{- end }}

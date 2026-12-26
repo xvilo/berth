@@ -1,0 +1,8 @@
+#!/bin/bash
+case "$1" in
+    auth) [ -e "$CLAUDE_SECURESTORAGE_CONFIG_DIR/.credentials.json" ] ;;
+    remote-control)
+        echo "Code anywhere with the Claude mobile app or https://claude.ai/code?environment=env_e2e"
+        exec sleep infinity
+        ;;
+esac

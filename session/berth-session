@@ -1,0 +1,154 @@
+#!/bin/bash
+# berth-session run     the pod's main process: clone, wait for a login, serve Remote Control
+# berth-session ready   succeeds while Remote Control is connected
+# berth-session status  what berth asks before it reports on or removes a session, as JSON
+set -euo pipefail
+
+run_dir=${BERTH_RUN_DIR:-/tmp/berth}
+retry=${BERTH_RETRY_SECONDS:-10}
+name=${BERTH_REPO##*/}
+checkout="$HOME/src/$name"
+
+say() { echo "berth: $*"; }
+
+set_state() {
+    echo "$1" >"$run_dir/state.new"
+    mv "$run_dir/state.new" "$run_dir/state"
+}
+
+state() { cat "$run_dir/state" 2>/dev/null || echo starting; }
+
+clone() {
+    [ -d "$checkout" ] && return
+    local partial="$HOME/src/.$name.partial"
+    rm -rf "$partial"
+    mkdir -p "$HOME/src"
+    say "cloning $BERTH_REPO"
+    git clone "${BERTH_CLONE_URL:-https://github.com/$BERTH_REPO.git}" "$partial"
+    if [ -n "${BERTH_BRANCH:-}" ]; then
+        git -C "$partial" checkout "$BERTH_BRANCH" -- 2>/dev/null ||
+            git -C "$partial" checkout -b "$BERTH_BRANCH"
+    fi
+    echo "/.claude/worktrees/" >>"$partial/.git/info/exclude"
+    mv "$partial" "$checkout"
+}
+
+# Nobody is at a terminal to answer Claude Code's first-run questions. These
+# keys are what it writes itself once they are answered.
+answer_prompts() {
+    local config="$HOME/.claude.json"
+    [ -s "$config" ] || echo '{}' >"$config"
+    edit_config --arg dir "$checkout" '
+        .hasCompletedOnboarding = true
+        | .remoteDialogSeen = true
+        | .projects[$dir].hasTrustDialogAccepted = true'
+}
+
+edit_config() {
+    jq "$@" "$HOME/.claude.json" >"$HOME/.claude.json.new"
+    mv "$HOME/.claude.json.new" "$HOME/.claude.json"
+}
+
+# Signing in writes the account to ~/.claude.json of that one pod, and Remote
+# Control doesn't start without it. The shared credentials name it too.
+adopt_account() {
+    local account
+    account=$(jq -c '.claudeAiOauth | {accountUuid, organizationUuid}' \
+        "$CLAUDE_SECURESTORAGE_CONFIG_DIR/.credentials.json")
+    edit_config --argjson account "$account" '
+        if (.oauthAccount // {} | {accountUuid, organizationUuid}) == $account then .
+        else .oauthAccount = $account end'
+}
+
+wait_for_login() {
+    claude auth status >/dev/null 2>&1 && return
+    set_state waiting_for_login
+    say "no Claude login yet. Run in this pod: claude auth login"
+    until claude auth status >/dev/null 2>&1; do sleep "$retry"; done
+}
+
+serve() {
+    local title=$name line
+    [ -n "${BERTH_BRANCH:-}" ] && title="$name ($BERTH_BRANCH)"
+    cd "$checkout"
+    rm -f "$run_dir/link"
+    claude remote-control --name "$title" --spawn worktree \
+        --permission-mode "$BERTH_PERMISSION_MODE" </dev/null 2>&1 |
+        while IFS= read -r line; do
+            printf '%s\n' "$line"
+            # The first link is to the environment, which has every session of
+            # this checkout; later ones are to single sessions.
+            if [ ! -f "$run_dir/link" ] && [[ $line =~ https://claude\.ai/code[^[:space:][:cntrl:]]* ]]; then
+                echo "${BASH_REMATCH[0]}" >"$run_dir/link"
+                set_state connected
+            fi
+        done || true
+}
+
+run() {
+    trap 'trap - TERM; kill 0; exit 0' TERM INT
+    mkdir -p "$run_dir"
+    set_state starting
+
+    gh auth setup-git --hostname github.com
+    [ -z "${BERTH_GIT_USER_NAME:-}" ] || git config --global user.name "$BERTH_GIT_USER_NAME"
+    [ -z "${BERTH_GIT_USER_EMAIL:-}" ] || git config --global user.email "$BERTH_GIT_USER_EMAIL"
+    clone
+    if ! command -v claude >/dev/null; then
+        say "installing Claude Code"
+        curl -fsSL https://claude.ai/install.sh | bash
+    fi
+    answer_prompts
+
+    while true; do
+        wait_for_login
+        set_state starting
+        adopt_account
+        serve &
+        wait $!
+        set_state starting
+        say "remote control stopped, starting it again in ${retry}s"
+        sleep "$retry" &
+        wait $!
+    done
+}
+
+# One line for each place that holds work GitHub doesn't have.
+unsaved() {
+    [ -d "$checkout" ] || return 0
+    local trees tree changes commits stashes
+    # Each step fails the whole check: "couldn't tell" must not read as "clean".
+    trees=$(git -C "$checkout" worktree list --porcelain | sed -n 's/^worktree //p') || return
+    while IFS= read -r tree; do
+        [ -d "$tree" ] || continue
+        changes=$(git -C "$tree" status --porcelain | wc -l) || return
+        [ "$changes" -eq 0 ] || echo "$((changes)) uncommitted files in ${tree#"$HOME/src/"}"
+        commits=$(git -C "$tree" rev-list --count HEAD --not --branches --remotes) || return
+        [ "$commits" -eq 0 ] || echo "$commits unpushed commits on no branch in ${tree#"$HOME/src/"}"
+    done <<<"$trees"
+    commits=$(git -C "$checkout" rev-list --count --branches --not --remotes) || return
+    [ "$commits" -eq 0 ] || echo "$commits unpushed commits on local branches"
+    stashes=$(git -C "$checkout" stash list | wc -l) || return
+    [ "$stashes" -eq 0 ] || echo "$((stashes)) stashes"
+}
+
+status() {
+    local work link=""
+    work=$(unsaved) || return
+    [ ! -f "$run_dir/link" ] || link=$(cat "$run_dir/link")
+    jq -n --arg state "$(state)" --arg link "$link" --arg work "$work" '{
+        state: $state,
+        link: (if $link == "" then null else $link end),
+        unsaved: ($work | split("\n") | map(select(. != "")))
+    }'
+}
+
+case "${1:-}" in
+    run) run ;;
+    ready) [ "$(state)" = connected ] ;;
+    status) status ;;
+    *)
+        echo "usage: berth-session run|ready|status" >&2
+        exit 2
+        ;;
+esac

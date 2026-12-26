@@ -1,0 +1,15 @@
+berth is at http://{{ include "berth.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/mcp
+
+Add it to the Claude Code that should start sessions:
+
+  claude mcp add --scope user --transport http berth \
+    http://{{ include "berth.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/mcp \
+    --header "Authorization: Bearer <token>"
+
+The first session waits for a Claude login. Sign in once, for all sessions:
+
+  kubectl -n {{ .Release.Namespace }} exec -it <session>-0 -- claude auth login
+{{- if not .Values.allowedRepos }}
+
+allowedRepos is empty, so no session can be started yet.
+{{- end }}

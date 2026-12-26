@@ -1,0 +1,9 @@
+auth:
+  existingSecret: berth-auth
+allowedRepos: [my-user/*]
+session:
+  github:
+    existingSecret: github
+rules:
+  - repos: [my-user/big]
+    resources: { limits: { memory: 16Gi } }

@@ -1,0 +1,57 @@
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use berth::config::Config;
+use berth::mcp;
+use berth::sessions::{Exec, Sessions};
+use clap::Parser;
+use tokio::signal::unix::{SignalKind, signal};
+
+/// Claude Code sessions on Kubernetes, one pod per repository.
+#[derive(Parser)]
+#[command(version)]
+struct Args {
+    #[arg(long, env = "BERTH_CONFIG", default_value = "/etc/berth/config.yaml")]
+    config: PathBuf,
+    #[arg(long, env = "BERTH_LISTEN", default_value = "0.0.0.0:8080")]
+    listen: String,
+    /// Where sessions run. Defaults to the namespace berth itself is in.
+    #[arg(long, env = "BERTH_NAMESPACE")]
+    namespace: Option<String>,
+    /// What MCP clients send as their bearer token.
+    #[arg(long, env = "BERTH_TOKEN", hide_env_values = true)]
+    token: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn,berth=info".into()),
+        )
+        .with_ansi(std::io::stdout().is_terminal())
+        .init();
+    let args = Args::parse();
+    if args.token.is_empty() {
+        return Err("BERTH_TOKEN is empty".into());
+    }
+    let config = Config::parse(&std::fs::read_to_string(&args.config)?)?;
+    let client = kube::Client::try_default().await?;
+    let namespace = args
+        .namespace
+        .unwrap_or_else(|| client.default_namespace().to_owned());
+    let inside = Arc::new(Exec::new(client.clone(), &namespace));
+    let sessions = Sessions::new(config, client, &namespace, inside);
+
+    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    tracing::info!(listen = %args.listen, %namespace, "berth is up");
+    let mut terminate = signal(SignalKind::terminate())?;
+    axum::serve(listener, mcp::routes(Arc::new(sessions), &args.token))
+        .with_graceful_shutdown(async move {
+            terminate.recv().await;
+        })
+        .await?;
+    Ok(())
+}

@@ -1,0 +1,119 @@
+#!/bin/bash
+# Installs the chart in a throwaway kind cluster and drives berth over MCP.
+# Needs docker, kind, kubectl, helm, jq, and a berth:e2e image.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+cluster="berth-e2e"
+work=$(mktemp -d)
+# Never the user's own kubeconfig: its current context may be a real cluster.
+export KUBECONFIG="$work/kubeconfig"
+
+finish() {
+    local code=$?
+    if [ $code -ne 0 ]; then
+        kubectl -n berth get pods,statefulsets,pvc || true
+        kubectl -n berth logs deploy/berth --tail 30 || true
+    fi
+    [ -n "${KEEP:-}" ] || kind delete cluster --name $cluster
+    rm -rf "$work"
+    exit $code
+}
+trap finish EXIT
+
+step() { echo "--- $*"; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+k() { kubectl -n berth "$@"; }
+
+eventually() {
+    for _ in $(seq 60); do
+        "$@" >/dev/null 2>&1 && return
+        sleep 1
+    done
+    fail "timed out: $*"
+}
+
+# From the node: a port-forward can drop in the middle of the test.
+call() {
+    docker exec $cluster-control-plane curl -fsS "http://$berth/mcp" \
+        -H "Authorization: Bearer e2e" -H "Content-Type: application/json" \
+        -H "Accept: application/json, text/event-stream" -H "MCP-Protocol-Version: 2025-06-18" \
+        -d "$(jq -n --arg tool "$1" --argjson args "$2" \
+            '{jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: $tool, arguments: $args}}')" |
+        jq -c .result
+}
+stops() {
+    local answer
+    answer=$(call stop_session "$1")
+    [ "$(jq '.isError == true' <<<"$answer")" = false ] || { echo "$answer"; return 1; }
+}
+state() { call session_status "{\"id\":\"$id\"}" | jq -r .structuredContent.state; }
+state_is() { [ "$(state)" = "$1" ]; }
+gone() { ! k get "$1" "$2"; }
+in_pod() { k exec "$id-0" -- bash -c "$1"; }
+
+step "cluster and images"
+docker image inspect berth:e2e >/dev/null || fail "build berth:e2e first"
+docker build -q -t berth-session:e2e -f test/e2e/Dockerfile . &
+kind get clusters 2>/dev/null | grep -qx $cluster && kind delete cluster --name $cluster
+kind create cluster --name $cluster --wait 90s
+wait $!
+kind load docker-image --name $cluster berth:e2e berth-session:e2e
+
+step "install"
+kubectl create namespace berth
+k create secret generic berth-auth --from-literal=token=e2e
+k create secret generic github --from-literal=token=unused
+helm install berth deploy/helm/berth -n berth -f - <<V
+image: { repository: berth, tag: e2e }
+auth: { existingSecret: berth-auth }
+allowedRepos: [me/*]
+session:
+  image: { repository: berth-session, tag: e2e }
+  github: { existingSecret: github }
+  volume: { size: 100Mi }
+  resources: { requests: { memory: 32Mi } }
+login: { accessMode: ReadWriteOnce, size: 10Mi }
+V
+# Not helm --wait: kind's volumes bind when a pod first uses them, and the
+# first session is what uses the login volume.
+k rollout status deploy/berth --timeout 60s
+berth=$(k get svc berth -o jsonpath='{.spec.clusterIP}'):8080
+eventually docker exec $cluster-control-plane curl -fsS "http://$berth/healthz"
+
+step "a repository that isn't allowed is refused"
+[ "$(call start_session '{"repo":"other/x"}' | jq .isError)" = true ] || fail "was allowed"
+
+step "a session starts, waits for the login, then connects"
+id=$(call start_session '{"repo":"me/app"}' | jq -r .structuredContent.id)
+eventually state_is waiting_for_login
+in_pod 'echo "{\"claudeAiOauth\":{\"accountUuid\":\"a\",\"organizationUuid\":\"o\"}}" >/login/.credentials.json'
+eventually state_is connected
+k wait --for=condition=Ready "pod/$id-0" --timeout 30s
+
+step "the pod has no way into the cluster"
+in_pod '! [ -e /var/run/secrets/kubernetes.io ]' || fail "has a service account token"
+in_pod '! timeout 3 bash -c "</dev/tcp/10.96.0.1/443"' || fail "reaches the Kubernetes API"
+in_pod "! timeout 3 bash -c '</dev/tcp/${berth/://}'" || fail "reaches berth"
+in_pod 'timeout 10 bash -c "</dev/tcp/github.com/443"' || fail "can't reach GitHub"
+
+step "work survives a restart and holds up a stop"
+in_pod 'echo x >~/src/app/new'
+k delete pod "$id-0" --wait
+eventually state_is connected
+in_pod '[ "$(cat ~/src/app/new)" = x ]' || fail "lost the change"
+if stops "{\"id\":\"$id\"}"; then fail "stop lost work"; fi
+k get statefulset "$id" >/dev/null
+
+step "stop with discard_work removes everything but the login"
+stops "{\"id\":\"$id\",\"discard_work\":true}" || fail "didn't stop"
+eventually gone statefulset "$id"
+eventually gone pod "$id-0"
+eventually gone pvc "home-$id-0"
+k get pvc berth-login >/dev/null
+
+step "a clean session stops without discard_work"
+id=$(call start_session '{"repo":"me/app"}' | jq -r .structuredContent.id)
+eventually state_is connected
+stops "{\"id\":\"$id\"}" || fail "refused a clean session"
+eventually gone statefulset "$id"
+echo "all good"
