@@ -291,7 +291,7 @@ fakes_docker() {
     cat >"$dir/bin/docker" <<'S'
 #!/bin/bash
 [ ! -e "$FAKE/down" ] || exit 1
-if [ "$1" = ps ] && [ -e "$FAKE/hiccup" ]; then rm "$FAKE/hiccup"; exit 1; fi
+if [ -e "$FAKE/hiccup-$1" ]; then rm "$FAKE/hiccup-$1"; exit 1; fi
 case "$1" in
     ps) [ ! -s "$FAKE/containers" ] || echo id ;;
     inspect)
@@ -311,6 +311,7 @@ docker_dir() { run BERTH_DOCKER_DIR="$dir/d" "$@"; }
 # Not the range that outgoing connections use.
 port=$((20000 + $$ % 5000))
 listens() { bash -c "</dev/tcp/127.0.0.1/$1"; }
+listens6() { bash -c "</dev/tcp/::1/$1"; }
 says() { [ "$(socat -t2 - "$1" </dev/null)" = "$2" ]; }
 ended() { ! kill -0 "$1"; }
 
@@ -352,10 +353,12 @@ service=$!
 check "a port answers on localhost" eventually says "TCP:127.0.0.1:$port" hello
 has_ipv6() { [ -e /proc/net/if_inet6 ] && grep -q ' lo$' /proc/net/if_inet6; }
 if has_ipv6; then check "and on its IPv6 address" eventually says "TCP6:[::1]:$port" hello; fi
-touch "$dir/hiccup"
-echo . >"$dir/events"
-check "Docker not answering once doesn't close it for good" eventually test ! -e "$dir/hiccup"
-check "it is there again without another event" eventually says "TCP:127.0.0.1:$port" hello
+for question in ps inspect; do
+    touch "$dir/hiccup-$question"
+    echo . >"$dir/events"
+    check "Docker not answering $question once doesn't close it for good" eventually test ! -e "$dir/hiccup-$question"
+    check "it is there again without another event" eventually says "TCP:127.0.0.1:$port" hello
+done
 
 slow=$((port + 1))
 socat -t5 "UNIX-LISTEN:$dir/d/port-$slow.sock,fork" SYSTEM:"cat >/dev/null; sleep 1; echo late" &
@@ -373,6 +376,8 @@ eventually listens $slow
 check "an answer may come long after the question" test "$(echo question | socat -t5 - TCP:127.0.0.1:$slow)" = late
 check "a port that is in use is left alone" says "TCP:127.0.0.1:$((port + 2))" mine
 check "and the log says so, once" eventually test "$(grep -c "forward port $((port + 2))" "$dir/log")" = 1
+taken6() { for _ in $(seq 30); do ! listens6 "$1" || return 0; sleep 0.1; done; return 1; }
+check "nor is half of it taken" not taken6 $((port + 2))
 kill $mine
 check "it is forwarded once it is free" eventually says "TCP:127.0.0.1:$((port + 2))" container
 kill $slow_service $other_service

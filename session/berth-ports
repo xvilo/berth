@@ -30,8 +30,9 @@ published() {
     ids=$(docker ps -q --no-trunc 2>/dev/null) || return
     [ -n "$ids" ] || return 0
     # It fails for a container that is gone by now, but still prints the rest.
+    # Then sync uses that, and looks again.
     # shellcheck disable=SC2086
-    { docker inspect $ids 2>/dev/null || true; } | jq -r '
+    docker inspect $ids 2>/dev/null | jq -r '
         [.[].NetworkSettings.Ports // {} | to_entries[]
             | select(.key | endswith("/tcp")) | .value[]?.HostPort]
         | unique[] | select(. != "")'
@@ -51,11 +52,17 @@ forward() {
         fi
         relay "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr" "UNIX-CONNECT:$socket" 2>/dev/null &
         forwards[$port]=$!
-        # What localhost is to some clients. Not every pod has IPv6.
-        relay "TCP6-LISTEN:$port,bind=[::1],ipv6only=1,reuseaddr" "UNIX-CONNECT:$socket" 2>/dev/null &
-        forwards6[$port]=$!
     fi
     # By then it is clear whether it could listen.
+    again=${again:-$retry}
+}
+
+# What localhost is to some clients. Not every pod has IPv6. Only after the
+# other one works, or half of a port that something else uses would be taken.
+forward6() {
+    relay "TCP6-LISTEN:$1,bind=[::1],ipv6only=1,reuseaddr" "UNIX-CONNECT:$dir/port-$1.sock" 2>/dev/null &
+    forwards6[$1]=$!
+    # An event can come before the other one has failed.
     again=${again:-$retry}
 }
 
@@ -80,6 +87,7 @@ sync() {
             unset "busy[$port]"
         elif kill -0 "${forwards[$port]}" 2>/dev/null; then
             unset "busy[$port]"
+            [ "$side" = engine ] || [ -n "${forwards6[$port]:-}" ] || forward6 "$port"
         else
             [ -n "${busy[$port]:-}" ] || echo "berth: can't forward port $port, is something else using it? Trying again until it works."
             busy[$port]=1
