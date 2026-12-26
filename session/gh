@@ -4,8 +4,9 @@
 set -euo pipefail
 if [ -n "${BERTH_GITHUB_TOKEN_FILE:-}" ]; then
     token=$(<"$BERTH_GITHUB_TOKEN_FILE")
-    # On GitHub Enterprise it is another variable, so that github.com doesn't get
-    # the token of a company's server.
+    # For GitHub Enterprise Server it is another variable, so that github.com
+    # doesn't get the token of a company's server. For *.ghe.com it isn't: gh uses
+    # GH_TOKEN there too.
     export "${BERTH_GIT_TOKEN_VAR:-GH_TOKEN}=$token"
 fi
 exec "${BERTH_GH:-/usr/bin/gh}" "$@"

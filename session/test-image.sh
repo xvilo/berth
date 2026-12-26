@@ -42,6 +42,19 @@ gh_token() { docker run --rm --entrypoint gh -e GH_HOST=git.test -e GH_ENTERPRIS
 [ "$(gh_token)" = one ] || fail "no token"
 if gh_token --hostname github.com; then fail "github.com gets it too"; fi
 
+step "glab takes the token of its own host, and only there"
+# Without a network, so the clone fails. glab is set up before that.
+glab_login() {
+    docker run --rm --network none --entrypoint bash -e BERTH_REPO=a/b -e "BERTH_GIT_HOST=$1" -e "GITLAB_HOST=$1" \
+        -e BERTH_GIT_TOKEN_VAR=GITLAB_TOKEN -e GITLAB_TOKEN=one "$image" -c "berth-session run >/dev/null 2>&1
+            printf 'protocol=https\nhost=$2\n\n' | glab auth git-credential get"
+}
+for host in gitlab.test gitlab.test:8443; do
+    login=$(glab_login $host $host) || fail "no token for $host"
+    grep -qx password=one <<<"$login" || fail "no token for $host: $login"
+    if login=$(glab_login $host gitlab.com); then fail "gitlab.com gets the token of $host: $login"; fi
+done
+
 step "a new volume gets Claude Code"
 skills='{"text": [], "plugins": [{"marketplace": "anthropics/skills", "install": ["document-skills"]}], "repos": [
     {"url": "https://github.com/anthropics/skills.git", "ref": null, "path": null, "skills": ["pdf"], "tokenFile": null}]}'

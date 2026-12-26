@@ -31,11 +31,11 @@ pub enum ConfigError {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    allowed_repos: GlobSet,
+    allowed_repos: Patterns,
     pub max_sessions: usize,
     pub session: SessionSpec,
     git_hosts: BTreeMap<String, GitHost>,
-    rules: Vec<(GlobSet, Rule)>,
+    rules: Vec<(Patterns, Rule)>,
 }
 
 #[derive(Deserialize)]
@@ -273,11 +273,11 @@ impl Config {
                 if rule.docker == Some(true) && file.session.docker.is_none() {
                     return Err(ConfigError::NoDocker);
                 }
-                Ok((patterns(&rule.repos, &git_hosts)?, rule))
+                Ok((Patterns::new(&rule.repos, &git_hosts)?, rule))
             })
             .collect::<Result<_, ConfigError>>()?;
         Ok(Self {
-            allowed_repos: patterns(&file.allowed_repos, &git_hosts)?,
+            allowed_repos: Patterns::new(&file.allowed_repos, &git_hosts)?,
             max_sessions: file.max_sessions,
             session: file.session,
             git_hosts,
@@ -287,7 +287,7 @@ impl Config {
 
     #[must_use]
     pub fn allows(&self, repo: &Repo) -> bool {
-        self.allowed_repos.is_match(repo.to_string())
+        self.allowed_repos.is_match(repo)
     }
 
     /// What runs on a host, or None when berth doesn't know it.
@@ -323,10 +323,9 @@ impl Config {
             spec.app = host.and_then(|host| host.app.clone());
             spec.kind = host.map_or(spec.kind, |host| host.kind);
         }
-        let name = repo.to_string();
         self.rules
             .iter()
-            .filter(|(repos, _)| repos.is_match(&name))
+            .filter(|(repos, _)| repos.is_match(repo))
             .fold(spec, |spec, (_, rule)| rule.apply(spec, repo))
     }
 }
@@ -359,27 +358,47 @@ impl Rule {
 
 type GitHosts = BTreeMap<String, GitHost>;
 
-fn patterns(globs: &[String], hosts: &GitHosts) -> Result<GlobSet, ConfigError> {
-    let mut set = GlobSetBuilder::new();
-    for glob in globs {
-        let mut wanted = glob.as_str();
-        if let Some((host, path)) = glob.split_once('/').filter(|(_, path)| path.contains('/')) {
-            let is_glob = host.contains(['*', '?', '[', '{', '\\']);
-            if host.eq_ignore_ascii_case(GITHUB) {
-                // The name of a repository there has no host.
-                wanted = path;
-            } else if !is_glob && !hosts.contains_key(&host.to_ascii_lowercase()) {
-                return Err(ConfigError::UnknownHost(glob.clone(), host.to_owned()));
-            }
+/// Globs for paths, by the host they are for. So stars never reach another host.
+#[derive(Debug, Clone)]
+struct Patterns(BTreeMap<String, GlobSet>);
+
+impl Patterns {
+    fn new(globs: &[String], hosts: &GitHosts) -> Result<Self, ConfigError> {
+        let mut sets = BTreeMap::new();
+        for glob in globs {
+            let (host, path) = split_pattern(glob, hosts)?;
+            sets.entry(host).or_insert_with(GlobSetBuilder::new).add(
+                GlobBuilder::new(path)
+                    .literal_separator(true)
+                    .case_insensitive(true)
+                    .build()?,
+            );
         }
-        set.add(
-            GlobBuilder::new(wanted)
-                .literal_separator(true)
-                .case_insensitive(true)
-                .build()?,
-        );
+        let sets = sets
+            .into_iter()
+            .map(|(host, set)| Ok((host, set.build()?)))
+            .collect::<Result<_, ConfigError>>()?;
+        Ok(Self(sets))
     }
-    Ok(set.build()?)
+
+    fn is_match(&self, repo: &Repo) -> bool {
+        let set = self.0.get(repo.host());
+        set.is_some_and(|set| set.is_match(repo.path()))
+    }
+}
+
+/// The host a pattern is for, which is github.com without one, and the rest.
+fn split_pattern<'a>(glob: &'a str, hosts: &GitHosts) -> Result<(String, &'a str), ConfigError> {
+    let (first, path) = glob.split_once('/').unwrap_or((glob, ""));
+    let known = |host: &String| host == GITHUB || hosts.contains_key(host);
+    if let Some(host) = host_name(first).filter(known) {
+        return Ok((host, path));
+    }
+    // No owner on GitHub has these in its name.
+    if first.contains(['.', ':']) {
+        return Err(ConfigError::UnknownHost(glob.to_owned(), first.to_owned()));
+    }
+    Ok((GITHUB.to_owned(), glob))
 }
 
 fn check_hosts(hosts: GitHosts) -> Result<GitHosts, ConfigError> {
@@ -391,6 +410,10 @@ fn check_hosts(hosts: GitHosts) -> Result<GitHosts, ConfigError> {
         };
         if written == GITHUB {
             return fail(format!("the login on {GITHUB} goes in session"));
+        }
+        if written.contains(':') && host.kind == HostKind::GitHub {
+            // gh leaves the port out when it looks for the host among the remotes.
+            return fail(format!("{name} has a port, which gh can't work with"));
         }
         if host.app.is_some() && host.kind != HostKind::GitHub {
             return fail(format!("{name} is not GitHub, so it has no app"));
@@ -710,11 +733,97 @@ gitHosts:
         }
     }
 
+    /// Whether a pattern matches, which has to be the same in a rule.
+    fn matches(pattern: &str, name: &str) -> bool {
+        let config = config(&format!(
+            "{HOSTS}  git: {{ type: gitlab }}
+allowedRepos: ['{pattern}']
+rules: [{{ repos: ['{pattern}'], image: matched }}]"
+        ));
+        let allowed = config.allows(&repo(name));
+        let ruled = config.session_for(&repo(name)).image == "matched";
+        assert_eq!(allowed, ruled, "{pattern} {name}");
+        allowed
+    }
+
+    #[test]
+    fn stars_do_not_reach_another_host() {
+        for pattern in ["**", "**/*", "*/**", "*/*", "g*/**", "{git,group}/**"] {
+            assert!(matches(pattern, "group/app"), "{pattern}");
+            for name in [
+                "gitlab.com/group/app",
+                "gitlab.com/group/sub/app",
+                "git.example.test/group/app",
+                "git/group/app",
+            ] {
+                assert!(!matches(pattern, name), "{pattern} {name}");
+            }
+        }
+        assert!(matches("octo/**/*", "octo/a"));
+        assert!(!matches("octo/**/*", "gitlab.com/octo/a"));
+        assert!(!matches("*/group/*", "gitlab.com/group/a"));
+    }
+
+    #[test]
+    fn a_pattern_with_a_host_is_about_that_host() {
+        for (pattern, name) in [
+            ("github.com/**", "octo/a"),
+            ("GitHub.com/*/*", "octo/a"),
+            ("gitlab.com/**", "gitlab.com/a/b"),
+            ("gitlab.com/**", "gitlab.com/a/b/c"),
+            ("GitLab.com:443/a/**", "gitlab.com/a/b/c"),
+            ("Git.Example.Test/**", "git.example.test/a/b"),
+            ("git/**", "git/a/b"),
+            ("Git/a/*", "git/a/b"),
+            // An owner with the name of a host needs the host too.
+            ("github.com/git/*", "github.com/git/a"),
+        ] {
+            assert!(matches(pattern, name), "{pattern} {name}");
+        }
+        for (pattern, name) in [
+            ("github.com/**", "gitlab.com/octo/a"),
+            ("gitlab.com/**", "octo/a"),
+            ("gitlab.com/**", "bare.test/a/b"),
+            ("gitlab.com/*", "gitlab.com/a/b"),
+            ("git/**", "github.com/git/a"),
+        ] {
+            assert!(!matches(pattern, name), "{pattern} {name}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_on_an_unknown_host_is_an_error_at_start() {
+        for pattern in [
+            "typo.com",
+            "typo.com/*",
+            "typo.com/**",
+            "typo.com/a/*",
+            "typo.com/a/b/c",
+            "gitlab.com:8443/**",
+            "typo:8443/a/*",
+            "*.com/**",
+            "gitlab.*/a/*",
+            "{gitlab.com,bare.test}/**",
+            "https://gitlab.com/a/*",
+        ] {
+            for extra in [
+                format!("allowedRepos: ['{pattern}']"),
+                format!("rules: [{{ repos: ['{pattern}'] }}]"),
+            ] {
+                let result = Config::parse(&format!("{SESSION}{HOSTS}{extra}"));
+                assert!(
+                    matches!(result, Err(ConfigError::UnknownHost(..))),
+                    "{extra}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_github_token_in_a_rule_goes_to_no_other_host() {
         let config = config(&format!(
             "{HOSTS}rules:
-  - {{ repos: ['**'], githubTokenSecret: {{ name: mine, key: token }} }}
+  - {{ repos: ['**', gitlab.com/**], githubTokenSecret: {{ name: mine, key: token }} }}
   - {{ repos: ['bare.test/**'], tokenSecret: {{ name: bare, key: token }} }}
   - {{ repos: ['acme/*'], tokenSecret: {{ name: acme, key: token }} }}"
         ));
@@ -760,6 +869,7 @@ gitHosts:
             "gitHosts: { gitlab.com: { type: gitea } }",
             "gitHosts: { 'https://gitlab.com': { type: gitlab } }",
             "gitHosts: { github.com: { type: github } }",
+            "gitHosts: { 'a.test:8443': { type: github } }",
             "gitHosts: { a.test: { type: gitlab }, A.test: { type: gitlab } }",
             "gitHosts: { a.test: { type: github, app: { clientId: '', privateKeyFile: /key } } }",
             &format!("gitHosts: {{ gitlab.com: {{ type: gitlab, {app} }} }}"),

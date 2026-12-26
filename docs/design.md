@@ -50,11 +50,19 @@ domain, as GitHub or GitLab.
   changed for sessions on github.com, down to the manifest.
 - **The type is said, not guessed.** A domain doesn't tell, and asking the server
   would need berth to reach it.
+- **A pattern is for one host,** which is github.com if it has none in front. So
+  `allowedRepos` and rules with `**` from before don't reach other hosts.
 - **One token per session,** that of the repository's host. `githubTokenSecret` in a
-  rule stays limited to github.com, because a rule for `**` from before must not send
-  it elsewhere. The token is in the variable that `gh` or `glab` reads for that host:
-  on GitHub Enterprise Server `GH_ENTERPRISE_TOKEN`, which `gh` never sends to
-  github.com.
+  rule only counts on github.com, as its name says, also when the rule is for other
+  hosts too.
+- **The token is in the variable that `gh` or `glab` reads for that host.** On GitHub
+  Enterprise Server that is `GH_ENTERPRISE_TOKEN`, which `gh` never sends to
+  github.com. The exception is a domain on `ghe.com`: `gh` wants `GH_TOKEN` there,
+  and uses it for github.com too. `glab` sends its token to every host in its config,
+  and the one it makes itself has gitlab.com. So `berth-session` writes one with only
+  the session's host.
+- **No port with GitHub.** `gh` leaves it out when it looks for the host among the
+  remotes of a checkout, and then finds none.
 - **berth talks to a host only for a GitHub App.** It sends the version of the API to
   github.com only: a server refuses versions that it doesn't know.
 - **An unknown host** in `allowedRepos` or a rule is an error at start. In

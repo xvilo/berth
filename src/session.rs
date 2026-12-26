@@ -217,9 +217,13 @@ pub fn session_id(repo: &Repo, branch: Option<&Branch>) -> String {
             slug.push('-');
         }
     }
-    if slug.starts_with(|c: char| c.is_ascii_digit()) {
-        slug.insert_str(0, "s-");
-    }
+    // A name has to start with a letter, and a group may start with a dot.
+    let slug = slug.trim_start_matches('-');
+    let mut slug = if slug.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        slug.to_owned()
+    } else {
+        format!("s-{slug}")
+    };
     slug.truncate(ID_MAX - HASH_LEN - 1);
     format!("{}-{hash}", slug.trim_end_matches('-'))
 }
@@ -464,7 +468,17 @@ mod tests {
     #[test]
     fn session_id_is_a_valid_stateful_set_name() {
         let long = format!("{}/{}", "o".repeat(39), "a".repeat(100));
-        for value in [long.as_str(), "x/.github", "x/_a_", "9/9"] {
+        for value in [
+            long.as_str(),
+            "x/.github",
+            "x/_a_",
+            "9/9",
+            "_/_",
+            "gitlab.com/_team/app",
+            "gitlab.com/.team/app",
+            "gitlab.com/_9/app",
+            "gitlab.com/_/_",
+        ] {
             let id = session_id(&repo(value), None);
             assert!(id.len() <= 52, "{id}");
             assert!(id.starts_with(|c: char| c.is_ascii_lowercase()), "{id}");

@@ -140,6 +140,11 @@ wrong "a host without a type" "existingSecret: a"
 wrong "an unknown type" "type: gitea"
 wrong "an App on GitLab" "type: gitlab, app: { clientId: a, existingSecret: a }"
 wrong "an App and a token on one host" "type: github, existingSecret: a, app: { clientId: a, existingSecret: a }"
+wrong_port=$(render -f ci/test-values.yaml --set 'session.gitHosts.a\.test:8443.type=github' 2>&1)
+check "a port with GitHub is an error" has "$wrong_port" "a.test:8443 has a port"
+check "but not the usual one" render -f ci/test-values.yaml --set 'session.gitHosts.a\.test:443.type=github'
+none=$(render_json -f ci/hosts-values.yaml --set session.github=null) || exit
+says "github.com can be null too" "$none" null .session.githubTokenSecret
 wrong "an App without a key on another host" "type: github, app: { clientId: a }"
 
 exit $failed

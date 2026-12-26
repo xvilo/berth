@@ -168,7 +168,9 @@ kubectl -n berth create secret generic gitlab --from-literal=token=glpat-...
 ```
 
 Then ask for `gitlab.com/my-group/app`, or paste the repository's URL. A name
-without a host is always on github.com, also in `allowedRepos` and rules.
+without a host is always on github.com, also in `allowedRepos` and rules: `**`
+there is all of github.com, and `gitlab.com/**` all of gitlab.com. The host itself
+can't have stars.
 
 - **On GitLab**, the token needs the scopes `api` and `write_repository`. A
   personal one gives every session all you can reach. One of a group or project
@@ -182,7 +184,8 @@ without a host is always on github.com, also in `allowedRepos` and rules.
 - **`access: read`** needs a GitHub App, so GitLab doesn't have it. There, a rule
   with a token that can only read does the same.
 - **A session only gets the token of its own host.** It can't push to another, or
-  read private repositories there.
+  read private repositories there. One exception: on a domain of `ghe.com`, `gh`
+  also offers it to github.com if somebody points it there.
 - **On a private address:** the NetworkPolicy keeps sessions from private networks.
   Make an exception for the server:
 
@@ -196,7 +199,8 @@ without a host is always on github.com, also in `allowedRepos` and rules.
 - **A certificate of your own authority** isn't trusted by itself. Add it in a
   session image of your own. With a GitHub App, berth's image needs it too.
 - The server has to answer on `https://`, at the root of its domain. A port is part
-  of the name: `gitlab.example.com:8443`. SSH isn't used.
+  of the name, `gitlab.example.com:8443`, and only works with GitLab, since `gh`
+  can't handle one. SSH isn't used.
 - Images of your own need a `berth-session` base image from the same version as
   berth, or later.
 

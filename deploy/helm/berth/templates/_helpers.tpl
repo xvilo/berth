@@ -63,6 +63,9 @@ The number is that of the host, since a mountPath can't hold every host.
 {{- if not (has $host.type (list "github" "gitlab")) }}
 {{- fail (printf "session.gitHosts: the type of %s has to be github or gitlab" $name) }}
 {{- end }}
+{{- if and (eq $host.type "github") (contains ":" (trimSuffix ":443" $name)) }}
+{{- fail (printf "session.gitHosts: %s has a port, which works with GitLab only" $name) }}
+{{- end }}
 {{- if or $app.clientId $app.existingSecret }}
 {{- if ne $host.type "github" }}
 {{- fail (printf "session.gitHosts: %s has an app, which only GitHub has" $name) }}
@@ -106,10 +109,13 @@ session:
   {{- if include "berth.usesApp" $ }}
   githubApp:
     {{- include "berth.app" (dict "app" .github.app "dir" (include "berth.appKeyDir" $)) | nindent 4 }}
-  {{- else if or .github.existingSecret (not .gitHosts) }}
+  {{- else }}
+  {{- $github := default dict .github }}
+  {{- if or $github.existingSecret (not .gitHosts) }}
   githubTokenSecret:
-    name: {{ required "session.github.existingSecret, session.github.app or session.gitHosts is needed" .github.existingSecret }}
-    key: {{ .github.key }}
+    name: {{ required "session.github.existingSecret, session.github.app or session.gitHosts is needed" $github.existingSecret }}
+    key: {{ $github.key }}
+  {{- end }}
   {{- end }}
   volumeSize: {{ .volume.size }}
   {{- with .volume.storageClass }}

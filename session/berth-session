@@ -34,6 +34,16 @@ set_up_git() {
     [ -z "${BERTH_GIT_USER_EMAIL:-}" ] || git config --global user.email "$BERTH_GIT_USER_EMAIL"
 }
 
+# glab sends GITLAB_TOKEN to every host in its config, and the one it makes itself
+# has gitlab.com. Without the host in there, it says that it isn't logged in.
+set_up_glab() {
+    local config="$HOME/.config/glab-cli/config.yml"
+    [ "${BERTH_GIT_TOKEN_VAR:-}" = GITLAB_TOKEN ] && [ ! -e "$config" ] || return 0
+    mkdir -p "${config%/*}"
+    # It refuses a file that others can read.
+    (umask 077 && printf 'hosts:\n    %s:\n        api_protocol: https\n        git_protocol: https\n' "$git_host" >"$config")
+}
+
 credential() {
     [ "$1" = get ] || return 0
     local token token_var=${BERTH_GIT_TOKEN_VAR:-GH_TOKEN}
@@ -300,6 +310,7 @@ run() {
     fi
 
     set_up_git
+    set_up_glab
     clone
     install_claude
     answer_prompts

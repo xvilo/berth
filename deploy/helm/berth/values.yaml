@@ -10,10 +10,11 @@ auth:
   key: token
 
 # Repositories a session may be started for, as globs: owner/name on github.com,
-# and with the host in front for those in session.gitHosts. A star stays within one
-# owner or group, two also match the groups in it. Empty allows none. A session runs what the
-# repository tells it to with your Claude login and git token at hand, so
-# only list repositories you trust.
+# and with the host in front for those in session.gitHosts. Without a host, stars
+# only match what is on github.com. A star stays within one owner or group, two also
+# match the groups in it. Empty allows none. A session runs what the repository
+# tells it to with your Claude login and git token at hand, so only list
+# repositories you trust.
 allowedRepos: []
 # - my-user/*
 # - gitlab.com/my-group/**
@@ -40,8 +41,8 @@ session:
       key: private-key.pem
       apiUrl: "" # https://api.github.com
   # Any number of other hosts, by their domain: GitHub Enterprise, GitLab.com and
-  # GitLab of your own. A session only gets the token of the host its repository
-  # is on.
+  # GitLab of your own, which can have a port. A session only gets the token of the
+  # host its repository is on.
   gitHosts: {}
   #   gitlab.com:
   #     type: gitlab
