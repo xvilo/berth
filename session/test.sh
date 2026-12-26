@@ -61,7 +61,7 @@ S
 }
 
 run() {
-    env -i PATH="$dir/home/.local/bin:$dir/bin:$clean_path" HOME="$dir/home" FAKE="$dir" GH_TOKEN=t \
+    env -i PATH="$dir/home/.local/bin:$dir/bin:$here:$clean_path" HOME="$dir/home" FAKE="$dir" GH_TOKEN=t \
         CLAUDE_SECURESTORAGE_CONFIG_DIR="$dir/login" BERTH_RUN_DIR="$dir/run" \
         BERTH_CLONE_URL="$dir/origin.git" BERTH_REPO=octo/harbor BERTH_RETRY_SECONDS=0.2 \
         BERTH_PERMISSION_MODE=default BERTH_GIT_USER_NAME=Ada BERTH_GIT_USER_EMAIL=ada@example.test \
@@ -152,6 +152,33 @@ run BERTH_BRANCH=feat/new "$here/berth-session" run >"$dir/log" 2>&1 &
 check "connects on a branch that doesn't exist yet" eventually state_is connected
 check "makes the branch" test "$(git -C "$dir/home/src/harbor" branch --show-current)" = feat/new
 kill %4 2>/dev/null
+
+setup app
+login
+echo ghs_first >"$dir/token"
+in_app() { run GH_TOKEN= GIT_TERMINAL_PROMPT=0 BERTH_GITHUB_TOKEN_FILE="$dir/token" BERTH_GH="$dir/bin/gh" "$@"; }
+git_login() { printf 'protocol=https\nhost=%s\n\n' "$1" | in_app git credential fill; }
+git_uses() { git_login github.com | grep -qx "password=$1"; }
+cat >"$dir/bin/gh" <<'S'
+#!/bin/bash
+echo "gh $*" >>"$FAKE/calls"
+echo "token ${GH_TOKEN:-none}"
+S
+in_app "$here/berth-session" run >"$dir/log" 2>&1 &
+check "connects with a token file" eventually state_is connected
+check "git logs in with the token file" git_uses ghs_first
+check "git logs in as GitHub wants for an App" grep -qx "username=x-access-token" <(git_login github.com)
+check "git offers the token to no other host" not grep -q ghs_ <(git_login example.test)
+check "gh gets the token from the file" test "$(in_app "$here/gh" pr list)" = "token ghs_first"
+check "gh gets its arguments" grep -qx "gh pr list" "$dir/calls"
+echo ghs_second >"$dir/token"
+check "git picks up a new token" git_uses ghs_second
+check "gh picks up a new token" test "$(in_app "$here/gh" pr list)" = "token ghs_second"
+check "the token is not kept in git's config or the log" not grep -rq ghs_ "$dir/home/.gitconfig" "$dir/log"
+rm "$dir/token"
+check "gh fails without the token file" not in_app "$here/gh" pr list
+check "gh keeps a fixed token" test "$(run BERTH_GH="$dir/bin/gh" "$here/gh" pr list)" = "token t"
+kill %5 2>/dev/null
 
 setup unreachable
 rm -rf "$dir/origin.git"

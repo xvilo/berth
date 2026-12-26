@@ -1,0 +1,11 @@
+auth:
+  existingSecret: berth-auth
+allowedRepos: [my-user/*]
+session:
+  github:
+    app:
+      clientId: Iv23liExample
+      existingSecret: github-app
+rules:
+  - repos: [my-org/*]
+    githubTokenSecret: { name: my-org-github, key: token }

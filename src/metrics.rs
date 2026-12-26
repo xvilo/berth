@@ -36,13 +36,15 @@ const STATES: [&str; 6] = [
     "stopping",
     "unknown",
 ];
-const STARTS: [&str; 7] = [
+const STARTS: [&str; 9] = [
     "started",
     "existing",
     "invalid",
     "not_allowed",
     "limit_reached",
     "still_stopping",
+    "access_not_limited",
+    "github",
     "error",
 ];
 const STOPS: [&str; 6] = [
@@ -78,6 +80,8 @@ fn outcome(err: &Error) -> &'static str {
         Error::NotFound(_) => "not_found",
         Error::UnsavedWork { .. } => "unsaved_work",
         Error::Unchecked { .. } => "unchecked",
+        Error::AccessNotLimited(_) => "access_not_limited",
+        Error::GitHub(_) => "github",
         Error::Kube(_) => "error",
     }
 }

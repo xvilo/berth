@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::config::Config;
 use crate::fake::Fake;
+use crate::github::Access;
 use crate::sessions::{Report, State};
 
 fn sessions(fake: &Fake) -> Arc<Sessions> {
@@ -19,12 +20,15 @@ session:
     )
     .unwrap();
     let inside = Arc::new(fake.clone());
-    Arc::new(Sessions::new(config, fake.client(), "berth", inside))
+    Arc::new(Sessions::new(config, fake.client(), "berth", inside).unwrap())
 }
 
 /// Its set was made at 10:00:00, as the fake says of all of them.
 async fn start(sessions: &Sessions, repo: &str) -> String {
-    let session = sessions.start(&repo.parse().unwrap(), None).await.unwrap();
+    let session = sessions
+        .start(&repo.parse().unwrap(), None, Access::Write)
+        .await
+        .unwrap();
     session.id
 }
 

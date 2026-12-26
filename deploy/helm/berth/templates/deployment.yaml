@@ -66,10 +66,23 @@ spec:
           volumeMounts:
             - name: config
               mountPath: /etc/berth
+            {{- if include "berth.usesApp" . }}
+            - name: github-app
+              mountPath: {{ include "berth.appKeyDir" . }}
+              readOnly: true
+            {{- end }}
       volumes:
         - name: config
           configMap:
             name: {{ include "berth.fullname" . }}
+        {{- if include "berth.usesApp" . }}
+        - name: github-app
+          secret:
+            secretName: {{ .Values.session.github.app.existingSecret }}
+            items:
+              - key: {{ .Values.session.github.app.key }}
+                path: private-key.pem
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector: {{- toYaml . | nindent 8 }}
       {{- end }}

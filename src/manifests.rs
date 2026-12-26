@@ -1,18 +1,21 @@
 use std::collections::BTreeMap;
 
+use k8s_openapi::ByteString;
 use k8s_openapi::api::apps::v1::{
     StatefulSet, StatefulSetPersistentVolumeClaimRetentionPolicy, StatefulSetSpec,
 };
 use k8s_openapi::api::core::v1::{
     Container, EnvFromSource, EnvVar, EnvVarSource, ExecAction, PersistentVolumeClaim,
     PersistentVolumeClaimSpec, PersistentVolumeClaimVolumeSource, PodSecurityContext, PodSpec,
-    PodTemplateSpec, Probe, SeccompProfile, SecretEnvSource, SecretKeySelector, Volume,
-    VolumeMount, VolumeResourceRequirements,
+    PodTemplateSpec, Probe, SeccompProfile, Secret, SecretEnvSource, SecretKeySelector,
+    SecretVolumeSource, Volume, VolumeMount, VolumeResourceRequirements,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
+use kube::{Resource, ResourceExt};
 
 use crate::config::SessionSpec;
+use crate::github::Access;
 use crate::session::{Branch, Repo};
 
 pub const MANAGED_BY: &str = "app.kubernetes.io/managed-by";
@@ -20,10 +23,14 @@ pub const SELECTOR: &str =
     "app.kubernetes.io/managed-by=berth,app.kubernetes.io/name=berth-session";
 pub const REPO: &str = "berth/repo";
 pub const BRANCH: &str = "berth/branch";
+/// Only on sessions whose token berth makes, and keeps fresh.
+pub const ACCESS: &str = "berth/access";
 pub const CONTAINER: &str = "session";
 
 const HOME: &str = "/home/agent";
 const LOGIN: &str = "/login";
+const GITHUB: &str = "/run/berth/github";
+const TOKEN_KEY: &str = "token";
 const USER: i64 = 1000;
 
 #[must_use]
@@ -31,6 +38,7 @@ pub fn stateful_set(
     id: &str,
     repo: &Repo,
     branch: Option<&Branch>,
+    access: Option<Access>,
     spec: &SessionSpec,
 ) -> StatefulSet {
     let labels = labels([
@@ -41,6 +49,11 @@ pub fn stateful_set(
     let mut annotations = BTreeMap::from([(REPO.to_owned(), repo.to_string())]);
     if let Some(branch) = branch {
         annotations.insert(BRANCH.to_owned(), branch.to_string());
+    }
+    let mut pod = pod(repo, branch, spec);
+    if let Some(access) = access {
+        annotations.insert(ACCESS.to_owned(), access.as_str().to_owned());
+        mount_token(&mut pod, id);
     }
 
     StatefulSet {
@@ -67,12 +80,62 @@ pub fn stateful_set(
                     labels: Some(labels),
                     ..ObjectMeta::default()
                 }),
-                spec: Some(pod(repo, branch, spec)),
+                spec: Some(pod),
             },
             volume_claim_templates: Some(vec![home_claim(spec)]),
             ..StatefulSetSpec::default()
         },
         ..StatefulSet::default()
+    }
+}
+
+/// The token of one session, removed together with it.
+#[must_use]
+pub fn token_secret(set: &StatefulSet, token: &str) -> Secret {
+    Secret {
+        metadata: ObjectMeta {
+            name: Some(token_secret_name(&set.name_any())),
+            labels: set.metadata.labels.clone(),
+            owner_references: set.owner_ref(&()).map(|owner| vec![owner]),
+            ..ObjectMeta::default()
+        },
+        data: Some(BTreeMap::from([(
+            TOKEN_KEY.to_owned(),
+            ByteString(token.as_bytes().to_vec()),
+        )])),
+        ..Secret::default()
+    }
+}
+
+fn token_secret_name(id: &str) -> String {
+    format!("{id}-github")
+}
+
+fn mount_token(pod: &mut PodSpec, id: &str) {
+    pod.volumes.get_or_insert_default().push(Volume {
+        name: "github".to_owned(),
+        secret: Some(SecretVolumeSource {
+            secret_name: Some(token_secret_name(id)),
+            default_mode: Some(0o440),
+            ..SecretVolumeSource::default()
+        }),
+        ..Volume::default()
+    });
+    for container in &mut pod.containers {
+        container
+            .volume_mounts
+            .get_or_insert_default()
+            .push(VolumeMount {
+                name: "github".to_owned(),
+                mount_path: GITHUB.to_owned(),
+                read_only: Some(true),
+                ..VolumeMount::default()
+            });
+        container.env.get_or_insert_default().push(EnvVar {
+            name: "BERTH_GITHUB_TOKEN_FILE".to_owned(),
+            value: Some(format!("{GITHUB}/{TOKEN_KEY}")),
+            value_from: None,
+        });
     }
 }
 
@@ -176,18 +239,18 @@ fn env(repo: &Repo, branch: Option<&Branch>, spec: &SessionSpec) -> Vec<EnvVar> 
             .into_iter()
             .filter_map(|(name, value)| Some(var(name, &value?))),
     );
-    vars.push(EnvVar {
+    vars.extend(spec.github_token_secret.as_ref().map(|secret| EnvVar {
         name: "GH_TOKEN".to_owned(),
         value: None,
         value_from: Some(EnvVarSource {
             secret_key_ref: Some(SecretKeySelector {
-                name: spec.github_token_secret.name.clone(),
-                key: spec.github_token_secret.key.clone(),
+                name: secret.name.clone(),
+                key: secret.key.clone(),
                 optional: None,
             }),
             ..EnvVarSource::default()
         }),
-    });
+    }));
     vars
 }
 
@@ -238,7 +301,17 @@ session:
         let repo: Repo = "octo/harbor".parse().unwrap();
         let branch = branch.map(|branch| branch.parse().unwrap());
         let spec = Config::parse(CONFIG).unwrap().session_for(&repo);
-        stateful_set("octo-harbor-1234abcd", &repo, branch.as_ref(), &spec)
+        stateful_set("octo-harbor-1234abcd", &repo, branch.as_ref(), None, &spec)
+    }
+
+    fn build_with_app(access: Access) -> StatefulSet {
+        let repo: Repo = "octo/harbor".parse().unwrap();
+        let config = CONFIG.replace(
+            "githubTokenSecret: { name: github, key: token }",
+            "githubApp: { clientId: a, privateKeyFile: /key }",
+        );
+        let spec = Config::parse(&config).unwrap().session_for(&repo);
+        stateful_set("octo-harbor-1234abcd", &repo, None, Some(access), &spec)
     }
 
     fn pod(set: &StatefulSet) -> PodSpec {
@@ -320,6 +393,69 @@ session:
             (source.name.as_str(), source.key.as_str()),
             ("github", "token")
         );
+    }
+
+    #[test]
+    fn a_token_of_the_app_comes_from_a_file_that_can_change() {
+        let set = build_with_app(Access::Read);
+        let container = container(&set);
+        assert!(!container.env.unwrap().iter().any(|v| v.name == "GH_TOKEN"));
+        let volumes = pod(&set).volumes.unwrap();
+        let volume = volumes.iter().find(|v| v.name == "github").unwrap();
+        let secret = volume.secret.clone().unwrap();
+        assert_eq!(
+            secret.secret_name.as_deref(),
+            Some("octo-harbor-1234abcd-github")
+        );
+        let mounts = container.volume_mounts.unwrap();
+        let mount = mounts.iter().find(|m| m.name == "github").unwrap();
+        assert_eq!(mount.read_only, Some(true));
+        // A subPath mount never sees a new token.
+        assert_eq!(mount.sub_path, None);
+        assert_eq!(
+            env(&set, "BERTH_GITHUB_TOKEN_FILE"),
+            Some(format!("{}/token", mount.mount_path))
+        );
+    }
+
+    #[test]
+    fn the_access_of_an_app_session_is_kept_as_annotation() {
+        for access in [Access::Read, Access::Write] {
+            let annotations = build_with_app(access).metadata.annotations.unwrap();
+            assert_eq!(annotations[ACCESS], access.as_str());
+        }
+        let annotations = build(None).metadata.annotations.unwrap();
+        assert!(!annotations.contains_key(ACCESS));
+    }
+
+    #[test]
+    fn a_fixed_token_session_has_no_token_file() {
+        let set = build(None);
+        assert_eq!(env(&set, "BERTH_GITHUB_TOKEN_FILE"), None);
+        assert_eq!(pod(&set).volumes.unwrap().len(), 1);
+        assert_eq!(container(&set).volume_mounts.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_token_secret_goes_when_the_session_goes() {
+        let mut set = build_with_app(Access::Write);
+        set.metadata.uid = Some("uid-1".to_owned());
+        let secret = token_secret(&set, "ghs_x");
+        assert_eq!(
+            secret.metadata.name.as_deref(),
+            Some("octo-harbor-1234abcd-github")
+        );
+        assert_eq!(secret.metadata.labels, set.metadata.labels);
+        let owner = secret.metadata.owner_references.unwrap().remove(0);
+        assert_eq!(
+            (owner.api_version.as_str(), owner.kind.as_str()),
+            ("apps/v1", "StatefulSet")
+        );
+        assert_eq!(
+            (owner.name.as_str(), owner.uid.as_str()),
+            ("octo-harbor-1234abcd", "uid-1")
+        );
+        assert_eq!(secret.data.unwrap()["token"].0, b"ghs_x");
     }
 
     #[test]

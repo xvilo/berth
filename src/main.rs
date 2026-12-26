@@ -48,7 +48,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .namespace
         .unwrap_or_else(|| client.default_namespace().to_owned());
     let inside = Arc::new(Exec::new(client.clone(), &namespace));
-    let sessions = Arc::new(Sessions::new(config, client, &namespace, inside));
+    let sessions = Arc::new(Sessions::new(config, client, &namespace, inside)?);
 
     if let Some(address) = args.metrics_listen {
         let listener = tokio::net::TcpListener::bind(address).await?;
@@ -59,10 +59,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!(listen = %args.listen, %namespace, "berth is up");
     let mut terminate = signal(SignalKind::terminate())?;
-    axum::serve(listener, mcp::routes(sessions, &args.token))
+    let server = axum::serve(listener, mcp::routes(sessions.clone(), &args.token))
         .with_graceful_shutdown(async move {
             terminate.recv().await;
-        })
-        .await?;
+        });
+    tokio::select! {
+        result = server => result?,
+        never = sessions.keep_tokens_fresh() => match never {},
+    }
     Ok(())
 }

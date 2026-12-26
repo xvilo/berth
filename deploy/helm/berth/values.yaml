@@ -23,10 +23,19 @@ session:
     repository: ghcr.io/xvilo/berth-session
     tag: "" # the chart's appVersion
     pullPolicy: IfNotPresent
+  # One of the two: a fixed token, or an App.
   github:
     # Secret with a GitHub token that can read and push the repositories.
     existingSecret: ""
     key: token
+    # A GitHub App, with which berth makes a token for each session that only
+    # works for its repository, and for an hour at a time.
+    app:
+      clientId: "" # or the App ID
+      # Secret with the App's private key. Only berth itself gets to see it.
+      existingSecret: ""
+      key: private-key.pem
+      apiUrl: "" # https://api.github.com
   git:
     userName: ""
     userEmail: ""
