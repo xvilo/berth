@@ -48,7 +48,7 @@ forward() {
         # Until the socket is there a connection would be taken and dropped,
         # which looks like a service that is up.
         if [ ! -S "$socket" ]; then
-            again=0.2
+            again=0.05
             return
         fi
         relay "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,nodelay" "UNIX-CONNECT:$socket" 2>/dev/null &

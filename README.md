@@ -186,7 +186,8 @@ If you upgrade berth from 0.2.0 with `helm upgrade --reuse-values`, use
   empty directory.
 - **Ports:** TCP only, and not those of containers with `--network host`.
   Containers can't reach a server that runs in the session itself, also not as
-  `host.docker.internal`: that is the engine's pod.
+  `host.docker.internal`: that is the engine's pod. A port can
+  refuse connections for up to about half a second after its container starts.
 - **Limits:** `session.docker.resources` holds for the engine and all its
   containers together. Those on one container, such as `docker run -m 1g`, are
   accepted but do nothing. If they use too much memory together, the engine and
