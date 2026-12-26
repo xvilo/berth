@@ -139,10 +139,22 @@ it, `start_session` says so and starts nothing.
   use the App before you go back to a fixed token, because their token is no
   longer renewed then.
 
-### Clusters with amd64 and arm64 nodes
+### amd64 and arm64
 
-Claude Code is installed into each session's volume, for the architecture it
-first started on. Keep sessions on one with
+Both images are built for `linux/amd64` and `linux/arm64`, and a session can
+move between nodes of either kind. Its volume moves along, so on the first
+start on the other architecture:
+
+- Claude Code is downloaded again, about 350 MB. Checkout, transcripts and
+  settings stay as they are.
+- Tools from mise are kept per architecture. Run `mise install` once to get
+  them for the new one.
+- Anything else that was compiled in the volume may not run: build output and
+  `node_modules` in the checkout, and what `npm -g`, `pip --user`, `cargo` or
+  `rustup` put in the home directory. berth leaves these alone; build or
+  install them again.
+
+To avoid that, keep sessions on one architecture with
 `session.nodeSelector: { kubernetes.io/arch: amd64 }`.
 
 ## Rules per repository
@@ -161,6 +173,43 @@ All rules that match apply, in order. An image of your own should be built
 `FROM ghcr.io/xvilo/berth-session`. That image has [mise](https://mise.jdx.dev)
 for languages and tools, which it installs into the session's volume.
 [`values.yaml`](deploy/helm/berth/values.yaml) has everything else.
+
+## Statistics
+
+`metrics.enabled: true` serves `/metrics` on port 9090 of a service of its own,
+`<release>-metrics`, for Prometheus or an OpenTelemetry collector:
+
+```yaml
+receivers:
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: berth
+          static_configs:
+            - targets: [berth-metrics.berth.svc:9090]
+```
+
+| Metric | Labels | |
+|---|---|---|
+| `berth_sessions` | `state` | Sessions now: `starting`, `waiting_for_login`, `connected`, `failed`, `stopping`, or `unknown` when the pod didn't answer |
+| `berth_sessions_readable` | | 0 while berth can't list the sessions; the other gauges about sessions are then absent |
+| `berth_session_limit` | | `maxSessions` |
+| `berth_oldest_session_created_timestamp_seconds` | | |
+| `berth_session_starts_total` | `outcome` | `started`, `existing`, `invalid`, `not_allowed`, `limit_reached`, `still_stopping`, `access_not_limited`, `github`, `error` |
+| `berth_session_stops_total` | `outcome` | `stopped`, `discarded`, `not_found`, `unsaved_work`, `unchecked`, `error` |
+| `berth_session_connect_seconds` | | Histogram: from the start until first connected. Leaves out sessions that waited for a login, and those starting while berth itself restarted |
+| `berth_mcp_calls_total` | `tool`, `result` | `ok` or `error`; a refusal is an `error` |
+| `berth_mcp_call_duration_seconds` | `tool` | Histogram |
+| `berth_kubernetes_errors_total` | `source` | Times the Kubernetes API failed `tools` or the `statistics` |
+| `berth_build_info` | `version` | |
+| `process_start_time_seconds` | | |
+
+berth looks at the sessions every 30 seconds, however often the page is read.
+Counts start at 0 when berth restarts.
+
+The page has no token. It names no repositories, branches or sessions. The
+chart's NetworkPolicy keeps session pods from it, and
+`networkPolicy.allowMetricsFrom` limits who else can read it.
 
 ## Security
 
@@ -198,5 +247,6 @@ a later version may change that. All of it is in
 cargo test            # berth, against an in-memory Kubernetes API
 session/test.sh       # the session script, against a local git repository
 deploy/helm/test.sh   # what the chart renders
+docker build -t berth-session session && session/test-image.sh berth-session   # its image, with the real Claude Code
 docker build -t berth:e2e . && test/e2e/run.sh   # all of it, in a kind cluster
 ```

@@ -17,7 +17,11 @@ use crate::github::{self, Access, App, Token};
 use crate::manifests::{
     ACCESS, BRANCH, CONTAINER, MANAGED_BY, REPO, SELECTOR, stateful_set, token_secret,
 };
+use crate::metrics::Metrics;
 use crate::session::{Branch, InvalidName, Repo, session_id};
+
+mod observe;
+pub(crate) use observe::Seen;
 
 const LOG_LINES: i64 = 20;
 const EXEC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -125,6 +129,7 @@ pub struct Sessions {
     tokens: sync::Mutex<BTreeMap<String, Vec<Token>>>,
     /// Held while a session is made, removed or given a new token.
     changing: Mutex<()>,
+    metrics: Metrics,
 }
 
 impl Sessions {
@@ -143,7 +148,16 @@ impl Sessions {
             inside,
             tokens: sync::Mutex::default(),
             changing: Mutex::new(()),
+            metrics: Metrics::default(),
         })
+    }
+
+    pub(crate) fn metrics(&self) -> &Metrics {
+        &self.metrics
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.config.max_sessions
     }
 
     pub async fn start(
@@ -166,6 +180,7 @@ impl Sessions {
             } else if access == Access::Read && session.access.is_none() {
                 Err(Error::AccessNotLimited(repo.clone()))
             } else {
+                self.metrics.found_existing();
                 Ok(session)
             };
         }
@@ -195,6 +210,7 @@ impl Sessions {
                 self.sets().create(&PostParams::default(), &set).await?
             }
         };
+        self.metrics.started(&id);
         tracing::info!(%id, %repo, "session started");
         Ok(describe(&set, None))
     }
@@ -385,6 +401,7 @@ impl Sessions {
             self.sets().delete(id, &DeleteParams::foreground()).await?;
             self.take_tokens(id)
         };
+        self.metrics.stopped(id, discard_work);
         tracing::info!(%id, discard_work, "session stopped");
         if let Some(app) = &self.app {
             revoke_all(app, id, &tokens).await;

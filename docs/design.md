@@ -31,7 +31,7 @@ phone ─ claude.ai ─ your Claude Code
 
 **Session start (entrypoint)**
 1. Log git in to GitHub (`gh auth setup-git`, or a credential helper that reads the token file), set git name and email, clone if there is no checkout yet
-2. Install Claude Code into the home volume if missing; it updates itself there
+2. Install Claude Code into the home volume if it's missing or doesn't run, such as after a move to a node with another architecture; it updates itself there
 3. Merge `hasCompletedOnboarding`, `remoteDialogSeen` and `projects[<dir>].hasTrustDialogAccepted` into `~/.claude.json`, so nothing prompts
 4. Wait until the shared login is valid
 5. Loop `claude remote-control --name <repo> --spawn worktree --permission-mode <mode>`; the pod is ready once it reports connected
@@ -74,6 +74,24 @@ phone ─ claude.ai ─ your Claude Code
 - berth gets a Role in its own namespace: StatefulSets, pods, logs, exec (for the unpushed-work check). No right to read Secrets, though it can start pods that mount them. With a GitHub App it can also create and overwrite them, and holds the App's key
 - Session pods: non-root, no service account token, and a NetworkPolicy allowing DNS and internet but no LAN or cluster addresses, with a configurable exception list
 - **Accepted risk:** code in any session can read the shared Claude login and that session's GitHub token. Trust is pre-accepted, so a repo's own Claude hooks run unasked. The allowlist is the guard
+
+## Statistics
+
+`/metrics` is Prometheus text, off by default. A collector scrapes it, so berth
+needs no address to push to and does nothing different when nobody listens.
+
+- **Its own port and service, no token.** Scrapers expect none, and this keeps
+  the page away from whoever can reach the MCP port. So it holds no names: a
+  repository per series would also make a new series for each one ever started
+- **Collected in the background.** Only a pod knows whether it waits for a
+  login, and asking takes an exec. berth lists the sessions every 30 seconds and
+  asks just the pods that run but aren't ready, all at once, 10 seconds at most.
+  A stuck pod costs one `unknown`, and scrapes and tools never wait for it
+- **No guesses.** If the list fails, or is older than three rounds, the session
+  gauges are left out rather than 0 or old. `berth_sessions_readable` says so
+- **Time until connected** is from the StatefulSet's creation to the pod's
+  `Ready` transition, so it doesn't depend on the 30 seconds. Sessions that were
+  seen waiting for a login are left out: that measures a person
 
 ## Checked before building
 

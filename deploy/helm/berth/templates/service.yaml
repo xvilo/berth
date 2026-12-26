@@ -9,3 +9,20 @@ spec:
     - name: http
       port: {{ .Values.service.port }}
       targetPort: http
+{{- if .Values.metrics.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "berth.fullname" . }}-metrics
+  labels: {{- include "berth.labels" . | nindent 4 }}
+  {{- with .Values.metrics.service.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  selector: {{- include "berth.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
+{{- end }}

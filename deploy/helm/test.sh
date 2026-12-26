@@ -1,5 +1,6 @@
 #!/bin/bash
-# Checks what the chart renders for both ways to log in to GitHub. Needs helm.
+# Checks what the chart renders for both ways to log in to GitHub, and for
+# metrics on and off. Needs helm, jq and yq.
 set -uo pipefail
 cd "$(dirname "$0")/berth" || exit
 failed=0
@@ -40,5 +41,37 @@ check "both is an error" not render -f ci/app-values.yaml --set session.github.e
 check "neither is an error" not render --set auth.existingSecret=a
 check "an App without a key is an error" not render -f ci/app-values.yaml --set session.github.app.existingSecret=
 check "a key without an App is an error" not render -f ci/app-values.yaml --set session.github.app.clientId=
+
+render_json() { render "$@" | yq -o json -I 0; }
+check_json() { check "$1" jq -se "$3" <<<"$2"; }
+
+off=$(render_json -f ci/test-values.yaml) || exit
+on=$(render_json -f ci/metrics-values.yaml) || exit
+open=$(render_json -f ci/metrics-values.yaml --set networkPolicy.allowMetricsFrom=null) || exit
+both=$(render_json -f ci/metrics-values.yaml --set 'networkPolicy.allowFrom[0].podSelector.matchLabels.app=agent') || exit
+
+service='map(select(.kind == "Service" and .metadata.name == "berth-metrics"))[0]'
+container='map(select(.kind == "Deployment"))[0].spec.template.spec.containers[0]'
+policy='map(select(.kind == "NetworkPolicy" and .metadata.name == "berth"))'
+rule() { echo "${policy}[0].spec.ingress[] | select(.ports[0].port == $1)"; }
+
+check_json "nothing about metrics unless asked" "$off" 'tostring | contains("etrics") | not'
+check_json "berth listens on the metrics port" "$on" \
+    "${container}.env | any(.name == \"BERTH_METRICS_LISTEN\" and .value == \"0.0.0.0:9090\")"
+check_json "the metrics service points at that port" "$on" \
+    "($service.spec.ports[0].targetPort) as \$name | $container.ports | any(.name == \$name and .containerPort == 9090)"
+check_json "the metrics service gets its annotations" "$on" \
+    "${service}.metadata.annotations[\"prometheus.io/scrape\"] == \"true\""
+check_json "berth's own service doesn't offer metrics" "$on" \
+    'map(select(.kind == "Service" and .metadata.name == "berth"))[0].spec.ports | length == 1'
+check_json "metrics can be limited without limiting MCP" "$on" \
+    "($(rule 9090) | .from | length == 1) and ($(rule 8080) | has(\"from\") | not)"
+check_json "both can be limited" "$both" \
+    "($(rule 9090) | .from[0] | has(\"namespaceSelector\")) and ($(rule 8080) | .from[0] | has(\"podSelector\"))"
+check_json "no policy on berth when neither is limited" "$open" "$policy | length == 0"
+check_json "sessions keep the same way out" "$on$off" \
+    'map(select(.kind == "NetworkPolicy" and .metadata.name == "berth-sessions").spec) | length == 2 and .[0] == .[1]'
+check_json "no more rights in the cluster" "$on$off" \
+    'map(select(.kind == "Role").rules) | length == 2 and .[0] == .[1]'
 
 exit $failed

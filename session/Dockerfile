@@ -23,9 +23,12 @@ RUN usermod --login agent --home /home/agent --move-home vscode \
 COPY berth-session gh /usr/local/bin/
 
 # Claude Code and mise's tools live in the home volume, so they stay across
-# restarts and can update themselves.
+# restarts and can update themselves. The volume can move to a node with another
+# architecture, so mise keeps the tools for each apart.
+ARG TARGETARCH
 ENV HOME=/home/agent \
-    PATH=/home/agent/.local/bin:/home/agent/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    MISE_DATA_DIR=/home/agent/.local/share/mise-$TARGETARCH \
+    PATH=/home/agent/.local/bin:/home/agent/.local/share/mise-$TARGETARCH/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WORKDIR /home/agent
 USER 1000:1000
 ENTRYPOINT ["/usr/bin/tini", "--", "berth-session", "run"]

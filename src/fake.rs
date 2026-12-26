@@ -29,6 +29,9 @@ struct Objects {
     secrets: BTreeMap<String, Value>,
     refused: Vec<String>,
     report: Option<Report>,
+    hanging: Vec<String>,
+    asked: Vec<String>,
+    broken: bool,
     deletes: Vec<Value>,
 }
 
@@ -126,14 +129,35 @@ impl Fake {
             .any(|refused| refused == kind)
     }
 
+    /// The pod takes the question and never answers.
+    pub fn hang(&self, session: &str) {
+        let pod = format!("{session}-0");
+        self.0.lock().unwrap().hanging.push(pod);
+    }
+
+    /// The pods that were asked for a report.
+    pub fn asked(&self) -> Vec<String> {
+        self.0.lock().unwrap().asked.clone()
+    }
+
+    /// Whether the API refuses to list anything.
+    pub fn set_broken(&self, broken: bool) {
+        self.0.lock().unwrap().broken = broken;
+    }
+
     pub fn deletes(&self) -> Vec<Value> {
         self.0.lock().unwrap().deletes.clone()
     }
 }
 
 impl Inside for Fake {
-    fn report<'a>(&'a self, _pod: &'a str) -> BoxFuture<'a, Result<Report, String>> {
-        let report = self.0.lock().unwrap().report.clone();
+    fn report<'a>(&'a self, pod: &'a str) -> BoxFuture<'a, Result<Report, String>> {
+        let mut objects = self.0.lock().unwrap();
+        objects.asked.push(pod.to_owned());
+        if objects.hanging.iter().any(|hanging| hanging == pod) {
+            return Box::pin(std::future::pending());
+        }
+        let report = objects.report.clone();
         Box::pin(async move { report.ok_or_else(|| "container not found".to_owned()) })
     }
 }
@@ -172,11 +196,15 @@ fn matching(objects: &BTreeMap<String, Value>, query: &BTreeMap<String, String>)
 
 type Labels = Query<BTreeMap<String, String>>;
 
-async fn list_sets(State(fake): State<Fake>, Query(query): Labels) -> Json<Value> {
+async fn list_sets(State(fake): State<Fake>, Query(query): Labels) -> Response {
+    if fake.0.lock().unwrap().broken {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable");
+    }
     let items = matching(&fake.0.lock().unwrap().sets, &query);
     Json(
         json!({ "apiVersion": "apps/v1", "kind": "StatefulSetList", "metadata": {}, "items": items }),
     )
+    .into_response()
 }
 
 async fn list_pods(State(fake): State<Fake>, Query(query): Labels) -> Json<Value> {

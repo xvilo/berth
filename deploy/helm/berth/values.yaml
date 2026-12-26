@@ -89,9 +89,22 @@ networkPolicy:
   # Who may reach berth, as NetworkPolicy peers. Empty lets anyone who has the
   # token.
   allowFrom: []
+  # The same for the metrics port, which has no token.
+  allowMetricsFrom: []
 
 service:
   port: 8080
+
+# Counts of sessions, starts, stops and MCP calls for Prometheus or an
+# OpenTelemetry collector, at http://<release>-metrics:<port>/metrics. There is
+# no token on it, so it gets a port and a service of its own. It names no
+# repositories or sessions.
+metrics:
+  enabled: false
+  port: 9090
+  service:
+    # Such as prometheus.io/scrape, for a Prometheus that finds services by it.
+    annotations: {}
 
 resources:
   requests:
