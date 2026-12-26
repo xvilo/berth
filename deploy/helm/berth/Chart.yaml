@@ -3,8 +3,8 @@ name: berth
 description: Claude Code Remote Control sessions, one pod per GitHub repository.
 type: application
 # Both are set from the git tag when the chart is published.
-version: 0.3.0
-appVersion: "0.3.0"
+version: 0.3.1
+appVersion: "0.3.1"
 home: https://github.com/xvilo/berth
 sources:
   - https://github.com/xvilo/berth
