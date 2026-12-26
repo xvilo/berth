@@ -33,6 +33,23 @@ clone() {
     mv "$partial" "$checkout"
 }
 
+claude_runs() { claude --version >/dev/null 2>&1; }
+
+# The volume may come from a node with another architecture, or an install may
+# have been cut off. The installer reports success but keeps the version that is
+# there, whatever is in the file, so that has to go first.
+install_claude() {
+    claude_runs && return
+    say "installing Claude Code for $(uname -m)"
+    rm -rf "$HOME/.local/share/claude" "$HOME/.local/bin/claude"
+    curl -fsSL https://claude.ai/install.sh | bash
+    hash -r
+    if ! claude_runs; then
+        say "the installed Claude Code doesn't run"
+        return 1
+    fi
+}
+
 # Nobody is at a terminal to answer Claude Code's first-run questions. These
 # keys are what it writes itself once they are answered.
 answer_prompts() {
@@ -94,10 +111,7 @@ run() {
     [ -z "${BERTH_GIT_USER_NAME:-}" ] || git config --global user.name "$BERTH_GIT_USER_NAME"
     [ -z "${BERTH_GIT_USER_EMAIL:-}" ] || git config --global user.email "$BERTH_GIT_USER_EMAIL"
     clone
-    if ! command -v claude >/dev/null; then
-        say "installing Claude Code"
-        curl -fsSL https://claude.ai/install.sh | bash
-    fi
+    install_claude
     answer_prompts
 
     while true; do
