@@ -185,13 +185,18 @@ run() {
 # One line for each place that holds work GitHub doesn't have.
 unsaved() {
     [ -d "$checkout" ] || return 0
-    local trees tree changes commits stashes
+    local trees tree said changes unread commits stashes
     # Each step fails the whole check: "couldn't tell" must not read as "clean".
     trees=$(git -C "$checkout" worktree list --porcelain | sed -n 's/^worktree //p') || return
     while IFS= read -r tree; do
         [ -d "$tree" ] || continue
-        changes=$(git -C "$tree" status --porcelain | wc -l) || return
-        [ "$changes" -eq 0 ] || echo "$((changes)) uncommitted files in ${tree#"$HOME/src/"}"
+        said=$(LC_ALL=C git -C "$tree" status --porcelain 2>&1) || { echo "$said" >&2; return 1; }
+        changes=$(grep -c "^[ MTADRCU?]\{2\} " <<<"$said" || true)
+        [ "$changes" -eq 0 ] || echo "$changes uncommitted files in ${tree#"$HOME/src/"}"
+        # A container can leave a directory that only its own user can read, such
+        # as that of a database. Git warns, and says nothing else about it.
+        unread=$(grep -c "^warning: could not open directory" <<<"$said" || true)
+        [ "$unread" -eq 0 ] || echo "$unread directories that git can't read in ${tree#"$HOME/src/"}"
         commits=$(git -C "$tree" rev-list --count HEAD --not --branches --remotes) || return
         [ "$commits" -eq 0 ] || echo "$commits unpushed commits on no branch in ${tree#"$HOME/src/"}"
     done <<<"$trees"

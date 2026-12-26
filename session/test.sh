@@ -136,6 +136,11 @@ git -C "$repo" add new && git -C "$repo" -c user.name=t -c user.email=t@example.
 check "sees unpushed commits" unsaved_has "unpushed"
 git -C "$repo" push -q origin main
 check "is clean after a push" clean
+mkdir -m 000 "$repo/data"
+check "sees a directory that git can't read" unsaved_has "1 directories that git can't read in harbor"
+echo /data >>"$repo/.git/info/exclude"
+check "but not one that git ignores" clean
+rmdir "$repo/data"
 git -C "$repo" worktree add -q -b wt "$repo/.claude/worktrees/wt"
 check "a worktree by itself is not unsaved work" clean
 touch "$repo/.claude/worktrees/wt/file"

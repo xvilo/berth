@@ -192,6 +192,10 @@ If you upgrade berth from 0.2.0 with `helm upgrade --reuse-values`, use
   all its containers are stopped, and `session_status` says so.
 - **Room:** the engine has to fit on the node its session is on. If it doesn't,
   it waits until there is room.
+- **Files of a container's own user**, such as a database's in `./data`, hold up
+  `stop_session` when git can't read them. Add them to `.gitignore`.
+- **SELinux:** untested on nodes that enforce it for containers. Both pods use one
+  volume, and could lose access to it.
 - **What doesn't last:** images, containers and Docker's own volumes go when the
   engine's pod restarts and when the session stops. `stop_session` doesn't warn
   about them.
