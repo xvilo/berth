@@ -1,6 +1,6 @@
 # Design
 
-berth starts Claude Code sessions on Kubernetes, one pod per GitHub repository,
+berth starts Claude Code sessions on Kubernetes, one pod per git repository,
 when a Claude Code agent asks for one over MCP.
 
 ## How it works
@@ -15,7 +15,7 @@ phone ─ claude.ai ─ your Claude Code
         pod octo-harbor-a1b2 ── outbound ── claude.ai ─ phone
           /home/agent  own volume: checkout, transcripts, Claude Code
           /login       shared volume: Claude login only
-          GitHub       GH_TOKEN from a Secret, or a token file berth renews
+          git token    from a Secret, or a file berth renews; only for its own host
 ```
 
 **MCP tools**
@@ -30,7 +30,7 @@ phone ─ claude.ai ─ your Claude Code
 **Why a StatefulSet per session:** at most one pod, restarted after a reboot, and `persistentVolumeClaimRetentionPolicy.whenDeleted: Delete` removes the volume with it. All state is in labels and annotations, so berth needs no database.
 
 **Session start (entrypoint)**
-1. Log git in to GitHub (`gh auth setup-git`, or a credential helper that reads the token file), set git name and email, clone if there is no checkout yet
+1. Log git in to the repository's host (`gh auth setup-git`, or a credential helper for other hosts and token files), set git name and email, clone if there is no checkout yet
 2. Install Claude Code into the home volume if it's missing or doesn't run, such as after a move to a node with another architecture; it updates itself there
 3. Merge `hasCompletedOnboarding`, `remoteDialogSeen` and `projects[<dir>].hasTrustDialogAccepted` into `~/.claude.json`, so nothing prompts
 4. Add `BERTH_CLAUDE_SETTINGS` to `~/.claude/settings.json`, if there are any
@@ -38,7 +38,36 @@ phone ─ claude.ai ─ your Claude Code
 6. Wait until the shared login is valid
 7. Loop `claude remote-control --name <repo> --spawn worktree --permission-mode <mode>`; the pod is ready once it reports connected
 
-**Config** (Helm values → config file): allowed repos (globs, empty = none), max sessions (5), image, volume size, resources, permission mode (`default`). Per-repo rules can override image, env, `envFrom` secrets, resources and GitHub token secret. The last one matters because a fine-grained token covers one owner, so `acme-labs` needs its own.
+**Config** (Helm values → config file): allowed repos (globs, empty = none), max sessions (5), image, volume size, resources, permission mode (`default`). Per-repo rules can override image, env, `envFrom` secrets, resources and token secret. The last one matters because a fine-grained token covers one owner, so `acme-labs` needs its own.
+
+## Git hosts
+
+`session.github` is about github.com, and `session.gitHosts` has any others by
+domain, as GitHub or GitLab.
+
+- **Names:** `owner/name` is on github.com, as before there were others. Elsewhere
+  the host goes in front. The same name is in `allowedRepos`, rules, annotations
+  and answers, and the id of a session has the host in its hash. So nothing
+  changed for sessions on github.com, down to the manifest.
+- **The type is said, not guessed.** A domain doesn't tell, and asking the server
+  would need berth to reach it.
+- **A pattern is for one host,** which is github.com if it has none in front. So
+  `allowedRepos` and rules with `**` from before don't reach other hosts.
+- **One token per session,** that of the repository's host. `githubTokenSecret` in a
+  rule only counts on github.com, as its name says, also when the rule is for other
+  hosts too.
+- **The token is in the variable that `gh` or `glab` reads for that host.** On GitHub
+  Enterprise Server that is `GH_ENTERPRISE_TOKEN`, which `gh` never sends to
+  github.com, but does send to another server if a command names one. On a domain of
+  `ghe.com` it wants `GH_TOKEN`, and uses that for github.com too. `glab` sends its token to every host in its config,
+  and the one it makes itself has gitlab.com. So `berth-session` writes one with only
+  the session's host.
+- **No port with GitHub.** `gh` leaves it out when it looks for the host among the
+  remotes of a checkout, and then finds none.
+- **berth talks to a host only for a GitHub App.** It sends the version of the API to
+  github.com only: a server refuses versions that it doesn't know.
+- **An unknown host** in `allowedRepos` or a rule is an error at start. In
+  `start_session` the answer has the hosts berth does know.
 
 ## GitHub App tokens
 
@@ -149,7 +178,7 @@ both ways and a new engine pod.
 - berth gets a Role in its own namespace: StatefulSets, pods, logs, exec (for the unpushed-work check). No right to read Secrets, though it can start pods that mount them. With a GitHub App it can also create and overwrite them, and holds the App's key
 - Docker engine pods: root in their own user namespace only, no service account token, the same NetworkPolicy. They have `NET_ADMIN` in their own network, which Docker needs, so that policy only holds with a network plugin that doesn't let a pod use another address
 - Session pods: non-root, no service account token, and a NetworkPolicy allowing DNS and internet but no LAN or cluster addresses, with a configurable exception list
-- **Accepted risk:** code in any session can read the shared Claude login and that session's GitHub token. Trust is pre-accepted, so a repo's own Claude hooks run unasked. The allowlist is the guard
+- **Accepted risk:** code in any session can read the shared Claude login and that session's git token. Trust is pre-accepted, so a repo's own Claude hooks run unasked. The allowlist is the guard
 
 ## Statistics
 
@@ -186,5 +215,5 @@ On 2026-12-26, with Claude Code 2.1.358, two containers sharing one login volume
 
 ## Not in v1
 
-GitLab, idle cleanup, a web UI, and sending a first prompt
+Idle cleanup, a web UI, and sending a first prompt
 along with the start (Remote Control has no documented way to do it).

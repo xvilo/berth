@@ -1,11 +1,12 @@
 # berth
 
-Claude Code sessions on your own Kubernetes cluster, one pod per GitHub
-repository, started by asking for one.
+Claude Code sessions on your own Kubernetes cluster, one pod per git
+repository, started by asking for one. Repositories can be on GitHub, GitHub
+Enterprise, GitLab.com and [GitLab of your own](#gitlab-and-github-enterprise).
 
 You tell a Claude Code session "start a session for my-user/app". It asks
-berth, over MCP. berth starts a pod that clones the repository, is logged in to
-GitHub, and connects with [Remote Control](https://code.claude.com/docs/en/remote-control).
+berth, over MCP. berth starts a pod that clones the repository, is logged in where
+it is hosted, and connects with [Remote Control](https://code.claude.com/docs/en/remote-control).
 A moment later the new session is in your Claude app and on
 [claude.ai/code](https://claude.ai/code).
 
@@ -16,7 +17,7 @@ Claude app ── claude.ai ── your Claude Code
                              berth ── Kubernetes API
                                │ one StatefulSet per session
                                ▼
-Claude app ── claude.ai ── session pod: checkout, gh, claude remote-control
+Claude app ── claude.ai ── session pod: checkout, gh or glab, claude remote-control
 ```
 
 Pods only connect outwards, so there is nothing to expose.
@@ -27,10 +28,10 @@ berth is not made or endorsed by Anthropic.
 
 | Tool | |
 |---|---|
-| `start_session(repo, branch?, access?)` | Starts a session, or returns the one there already is for that repository and branch. With a [GitHub App](#a-github-app-instead-of-a-token), `access` can be `read` |
+| `start_session(repo, branch?, access?)` | Starts a session, or returns the one there already is for that repository and branch. `repo` is `owner/name` on github.com, and elsewhere a URL or `gitlab.com/group/name`. With a [GitHub App](#a-github-app-instead-of-a-token), `access` can be `read` |
 | `list_sessions()` | |
-| `session_status(id)` | State, link, work that isn't on GitHub yet, last log lines, and how its [Docker](#docker) engine is doing |
-| `stop_session(id, discard_work?)` | Deletes pod and checkout. Refuses while there is work that isn't on GitHub, unless `discard_work` is set |
+| `session_status(id)` | State, link, work that isn't pushed yet, last log lines, and how its [Docker](#docker) engine is doing |
+| `stop_session(id, discard_work?)` | Deletes pod and checkout. Refuses while there is work that isn't pushed, unless `discard_work` is set |
 
 A session keeps its volume until it is stopped, so a restart or a moved pod
 goes on where it was.
@@ -104,7 +105,7 @@ renews it while the session runs and revokes it when the session stops.
 3. Choose "Install App" and pick the repositories. A private App can only be
    installed on the account that owns it. For repositories of another owner,
    make the App public and install it there too, or give them a
-   `githubTokenSecret` in a [rule](#rules-per-repository).
+   `tokenSecret` in a [rule](#rules-per-repository).
 4. Give berth the key, and delete the downloaded file:
 
    ```sh
@@ -138,6 +139,71 @@ it, `start_session` says so and starts nothing.
 - Running sessions keep the kind of login they started with. Stop those that
   use the App before you go back to a fixed token, because their token is no
   longer renewed then.
+
+### GitLab and GitHub Enterprise
+
+Add any number of hosts by their domain, next to `session.github` or instead of
+it:
+
+```yaml
+allowedRepos:
+  - my-user/*                       # github.com
+  - gitlab.com/my-group/**          # ** also matches the groups in it
+  - github.example.com/my-org/*
+session:
+  gitHosts:
+    gitlab.com:
+      type: gitlab
+      existingSecret: gitlab
+    gitlab.example.com:
+      type: gitlab
+      existingSecret: my-gitlab
+    github.example.com:
+      type: github
+      existingSecret: my-enterprise
+```
+
+```sh
+kubectl -n berth create secret generic gitlab --from-literal=token=glpat-...
+```
+
+Then ask for `gitlab.com/my-group/app`, or paste the repository's URL. A name
+without a host is always on github.com, also in `allowedRepos` and rules: `**`
+there is all of github.com, and `gitlab.com/**` all of gitlab.com. The host itself
+can't have stars.
+
+- **On GitLab**, the token needs the scopes `api` and `write_repository`. A
+  personal one gives every session all you can reach. One of a group or project
+  can do less; set it for some repositories with `tokenSecret` in a
+  [rule](#rules-per-repository). Sessions have
+  [`glab`](https://docs.gitlab.com/cli/) for merge requests and issues.
+- **On GitHub Enterprise**, a [GitHub App](#a-github-app-instead-of-a-token) works
+  too. Make it on your own server, and set `app` as in `session.github` in place of
+  `existingSecret`. berth finds the API at `https://<host>/api/v3`, or at
+  `https://api.<host>` for a domain on `ghe.com`; `apiUrl` can say otherwise.
+- **`access: read`** needs a GitHub App, so GitLab doesn't have it. There, a rule
+  with a token that can only read does the same.
+- **A session only gets the token of its own host.** It can't push to another, or
+  read private repositories there. One exception: `gh` also offers it to
+  another host if a command names one. From GitHub Enterprise Server that is any host
+  but github.com and `ghe.com`, and from a domain of `ghe.com` it is just those two.
+- **On a private address:** the NetworkPolicy keeps sessions from private networks.
+  Make an exception for the server:
+
+  ```yaml
+  networkPolicy:
+    extraEgress:
+      - to: [{ ipBlock: { cidr: 10.1.2.3/32 } }]
+        ports: [{ protocol: TCP, port: 443 }]
+  ```
+
+- **A certificate of your own authority** isn't trusted by itself. Add it in a
+  session image of your own. With a GitHub App, berth's image needs it too.
+- The server has to answer on `https://`, at the root of its domain. A port is part
+  of the name, `gitlab.example.com:8443`, and only works with GitLab, since `gh`
+  can't handle one. SSH isn't used.
+- Images of your own need a `berth-session` base image from the same version as
+  berth, or later.
 
 ### amd64 and arm64
 
@@ -239,7 +305,8 @@ session:
 
 - **Plugins** come from any marketplace that `claude plugin marketplace add`
   takes. They can also bring commands, hooks and MCP servers.
-- **Repositories** are `owner/name` on GitHub, or an `https://` address. berth
+- **Repositories** are `owner/name` on github.com, `host/group/name` on one of
+  your [other hosts](#gitlab-and-github-enterprise), or any `https://` address. berth
   takes every directory with a `SKILL.md` in `skills/`, else in
   `.claude/skills/`, else anywhere; `path` makes it look in one directory only. A
   repository that isn't a plugin marketplace belongs here too, such as those for
@@ -250,8 +317,8 @@ session:
   kubectl -n berth create secret generic my-org-skills --from-literal=token=github_pat_...
   ```
 
-  Without `tokenSecret`, a session uses its own GitHub token. That works if a
-  fixed token covers the repository, but not with a GitHub App.
+  Without `tokenSecret`, a session uses its own token. That works if it is a fixed
+  one that covers the repository, on the same host, but not with a GitHub App.
 - **Text** is the whole `SKILL.md` of a skill, up to 100 KiB.
 
 Every start of a pod gets the repositories again, so a restart brings what is new
@@ -297,7 +364,7 @@ own needs a `berth-session` base image from the same version as berth, or later.
 ```yaml
 rules:
   - repos: [my-org/*]
-    githubTokenSecret: { name: my-org-github, key: token }
+    tokenSecret: { name: my-org-github, key: token }
     image: ghcr.io/my-org/session:1
     envFromSecrets: [my-org-env]
     permissionMode: auto
@@ -309,7 +376,9 @@ rules:
 
 All rules that match apply, in order. Skills, environment variables and Claude
 Code's settings add to what is there; the rest replaces it. In `claudeSettings`,
-`null` takes a setting of all sessions away. An image of your own should be built
+`null` takes a setting of all sessions away. `tokenSecret` is for the host the
+repository is on; `githubTokenSecret`, its older name, only counts on github.com. An
+image of your own should be built
 `FROM ghcr.io/xvilo/berth-session`. That image has [mise](https://mise.jdx.dev)
 for languages and tools, which it installs into the session's volume.
 [`values.yaml`](deploy/helm/berth/values.yaml) has everything else.
@@ -357,7 +426,7 @@ chart's NetworkPolicy keeps session pods from it, and
   read and remove sessions. It can't choose what else is in a pod.
 - **A session trusts its repository.** Nobody is there to answer Claude Code's
   trust question, so berth answers it: the repository's own hooks and settings
-  apply. Code in a session can read your Claude login and the session's GitHub
+  apply. Code in a session can read your Claude login and the session's git
   token. Only allow repositories you trust.
 - Session pods have no Kubernetes credentials, and a NetworkPolicy keeps them
   from the cluster and private networks. `networkPolicy.extraEgress` makes

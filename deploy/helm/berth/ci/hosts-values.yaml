@@ -1,0 +1,31 @@
+auth:
+  existingSecret: berth-auth
+allowedRepos:
+  - gitlab.com/my-group/**
+  - github.example.com/my-org/*
+  - git.example.com:8443/my-group/app
+session:
+  gitHosts:
+    gitlab.com:
+      type: gitlab
+      existingSecret: gitlab-token
+    git.example.com:8443:
+      type: gitlab
+      existingSecret: my-gitlab
+      key: pat
+    gitlab.example.org:
+      type: gitlab
+    github.example.com:
+      type: github
+      app:
+        clientId: 1234567
+        existingSecret: example-app
+    acme.ghe.com:
+      type: github
+      app:
+        clientId: Iv23liExample
+        existingSecret: acme-app
+        key: key.pem
+rules:
+  - repos: [gitlab.example.org/my-group/app]
+    tokenSecret: { name: my-project, key: token }

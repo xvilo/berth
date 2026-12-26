@@ -20,13 +20,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::GitHubApp;
-use crate::session::Repo;
+use crate::session::{GITHUB, Repo};
 
 const API_VERSION: &str = "2026-03-10";
 const TIMEOUT: Duration = Duration::from_secs(10);
 const ANSWER_MAX: usize = 1024 * 1024;
 
-/// What a session may do on GitHub.
+/// What a session may do in its repository.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -114,11 +114,15 @@ pub struct App {
     client_id: String,
     key: RsaKeyPair,
     api: String,
+    /// GitHub Enterprise Server refuses versions it doesn't know, and is behind.
+    /// Without one it takes the oldest, which has the same answers.
+    version: Option<&'static str>,
     http: Client<HttpsConnector<HttpConnector>, Body>,
 }
 
 impl App {
-    pub fn new(config: &GitHubApp) -> Result<Self, SetupError> {
+    /// The App on one host.
+    pub fn new(host: &str, config: &GitHubApp) -> Result<Self, SetupError> {
         let file = &config.private_key_file;
         let key = PrivateKeyDer::from_pem_file(file)
             .map_err(|err| SetupError::Unreadable(file.display().to_string(), err))?;
@@ -139,7 +143,8 @@ impl App {
         Ok(Self {
             client_id: config.client_id.clone(),
             key: key.map_err(|err| SetupError::Key(err.to_string()))?,
-            api: config.api_url.trim_end_matches('/').to_owned(),
+            api: config.api_url(host),
+            version: (host == GITHUB).then_some(API_VERSION),
             http: Client::builder(TokioExecutor::new()).build(connector),
         })
     }
@@ -156,7 +161,7 @@ impl App {
         }
 
         let jwt = self.jwt();
-        let path = format!("/repos/{repo}/installation");
+        let path = format!("/repos/{}/installation", repo.path());
         let found = self.send(Method::GET, &path, &jwt, None).await;
         let Installation { id } = parse(&found.map_err(|err| match err {
             Error::Refused(StatusCode::NOT_FOUND, _) => Error::NotInstalled(repo.clone()),
@@ -220,14 +225,17 @@ impl App {
         bearer: &str,
         body: Option<&Value>,
     ) -> Result<Vec<u8>, Error> {
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method(method)
             .uri(format!("{}{path}", self.api))
             .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
             .header(header::ACCEPT, "application/vnd.github+json")
             .header(header::CONTENT_TYPE, "application/json")
-            .header(header::USER_AGENT, "berth")
-            .header("x-github-api-version", API_VERSION)
+            .header(header::USER_AGENT, "berth");
+        if let Some(version) = self.version {
+            request = request.header("x-github-api-version", version);
+        }
+        let request = request
             .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
             .map_err(|err| Error::Unreachable(err.to_string()))?;
         let answer = async {
@@ -269,12 +277,12 @@ mod tests {
         GitHubApp {
             client_id: CLIENT_ID.to_owned(),
             private_key_file: KEY_FILE.into(),
-            api_url: api_url.to_owned(),
+            api_url: Some(api_url.to_owned()),
         }
     }
 
     fn app(github: &FakeGitHub) -> App {
-        App::new(&config(&github.url)).unwrap()
+        App::new(GITHUB, &config(&github.url)).unwrap()
     }
 
     fn harbor() -> Repo {
@@ -326,7 +334,7 @@ mod tests {
         let github = FakeGitHub::start(&["octo/harbor"]).await;
         let mut config = config(&github.url);
         config.client_id = "other".to_owned();
-        let app = App::new(&config).unwrap();
+        let app = App::new(GITHUB, &config).unwrap();
         let err = app.token(&harbor(), Access::Write).await.unwrap_err();
         assert!(matches!(err, Error::Unauthorized), "{err:?}");
     }
@@ -343,7 +351,7 @@ mod tests {
             err.to_string(),
             "GitHub answered 502 Bad Gateway: Server Error"
         );
-        let app = App::new(&config("http://127.0.0.1:1")).unwrap();
+        let app = App::new(GITHUB, &config("http://127.0.0.1:1")).unwrap();
         let err = app.token(&harbor(), Access::Write).await.unwrap_err();
         assert!(matches!(err, Error::Unreachable(_)), "{err:?}");
     }
@@ -370,13 +378,13 @@ mod tests {
     #[test]
     fn both_key_formats_work_and_others_are_errors_at_start() {
         let mut config = config("https://api.github.com");
-        assert!(App::new(&config).is_ok());
+        assert!(App::new(GITHUB, &config).is_ok());
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/fake");
         config.private_key_file = format!("{dir}/app-key-pkcs8.pem").into();
-        assert!(App::new(&config).is_ok());
+        assert!(App::new(GITHUB, &config).is_ok());
         for file in ["missing.pem", "github.rs"] {
             config.private_key_file = format!("{dir}/{file}").into();
-            let result = App::new(&config);
+            let result = App::new(GITHUB, &config);
             assert!(matches!(result, Err(SetupError::Unreadable(..))), "{file}");
         }
     }

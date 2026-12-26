@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 
-use crate::config::Config;
+use crate::config::{Config, HostKind};
 use crate::github::{self, Access, App, Token};
 use crate::manifests::{
     ACCESS, BRANCH, CONTAINER, REPO, SELECTOR, home_claim_name, stateful_set, token_secret,
@@ -54,11 +54,12 @@ pub enum State {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Session {
     pub id: String,
+    /// owner/name on github.com, and with the host in front elsewhere.
     pub repo: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     /// What the session may do in the repository. Absent when it uses a fixed
-    /// GitHub token, which decides that by itself.
+    /// token, which decides that by itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access: Option<Access>,
     pub state: State,
@@ -100,20 +101,24 @@ pub enum Error {
     InvalidName(#[from] InvalidName),
     #[error("{0} is not in berth's allowedRepos")]
     NotAllowed(Repo),
+    #[error("berth doesn't know the host of {repo}; it knows {}", hosts.join(", "))]
+    UnknownHost { repo: Repo, hosts: Vec<String> },
+    #[error("berth has no token for {} on {}", .0.path(), .0.host())]
+    NoToken(Repo),
     #[error("there are already {0} sessions, the most berth allows; stop one first")]
     LimitReached(usize),
     #[error("the previous session {0} is still being removed; try again in a minute")]
     StillStopping(String),
     #[error("there is no session {0}")]
     NotFound(String),
-    #[error("{id} has work that isn't on GitHub: {}. Push it, or stop with discard_work", work.join("; "))]
+    #[error("{id} has work that isn't pushed: {}. Push it, or stop with discard_work", work.join("; "))]
     UnsavedWork { id: String, work: Vec<String> },
     #[error(
         "could not check {id} for unpushed work ({reason}). Stop with discard_work to remove it anyway"
     )]
     Unchecked { id: String, reason: String },
     #[error(
-        "{0} uses a fixed GitHub token, which berth can't limit to reading. Leave out access to \
+        "{0} uses a fixed token, which berth can't limit to reading. Leave out access to \
          give the session what that token allows"
     )]
     AccessNotLimited(Repo),
@@ -128,13 +133,20 @@ pub struct Sessions {
     client: Client,
     namespace: String,
     inside: Arc<dyn Inside>,
-    app: Option<App>,
+    /// By the host they are for.
+    apps: BTreeMap<String, Arc<App>>,
     /// Tokens that may still work, per session and oldest first. Lost when
     /// berth restarts: then every session gets a new one.
-    tokens: sync::Mutex<BTreeMap<String, Vec<Token>>>,
+    tokens: sync::Mutex<BTreeMap<String, Vec<Minted>>>,
     /// Held while a session is made, removed or given a new token.
     changing: Mutex<()>,
     metrics: Metrics,
+}
+
+/// A token, and the App that can revoke it.
+struct Minted {
+    token: Token,
+    app: Arc<App>,
 }
 
 impl Sessions {
@@ -144,9 +156,12 @@ impl Sessions {
         namespace: &str,
         inside: Arc<dyn Inside>,
     ) -> Result<Self, github::SetupError> {
-        let app = config.session.github_app.as_ref();
+        let apps = config
+            .apps()
+            .map(|(host, app)| Ok((host.to_owned(), Arc::new(App::new(host, app)?))))
+            .collect::<Result<_, github::SetupError>>()?;
         Ok(Self {
-            app: app.map(App::new).transpose()?,
+            apps,
             config,
             client,
             namespace: namespace.to_owned(),
@@ -171,6 +186,18 @@ impl Sessions {
         branch: Option<&Branch>,
         access: Access,
     ) -> Result<Session, Error> {
+        match self.config.host_kind(repo.host()) {
+            None => {
+                return Err(Error::UnknownHost {
+                    repo: repo.clone(),
+                    hosts: self.config.hosts().map(str::to_owned).collect(),
+                });
+            }
+            Some(HostKind::GitHub) if !repo.is_owner_and_name() => {
+                return Err(InvalidName::Repo(repo.to_string()).into());
+            }
+            Some(_) => {}
+        }
         if !self.config.allows(repo) {
             return Err(Error::NotAllowed(repo.clone()));
         }
@@ -204,16 +231,17 @@ impl Sessions {
         }
 
         let spec = self.config.session_for(repo);
-        let set = match &self.app {
-            Some(app) if spec.github_token_secret.is_none() => {
-                let set = stateful_set(&id, repo, branch, Some(access), &spec);
-                self.create_with_token(app, repo, access, &set).await?
+        let set = if spec.token_secret.is_some() {
+            if access == Access::Read {
+                return Err(Error::AccessNotLimited(repo.clone()));
             }
-            _ if access == Access::Read => return Err(Error::AccessNotLimited(repo.clone())),
-            _ => {
-                let set = stateful_set(&id, repo, branch, None, &spec);
-                self.sets().create(&PostParams::default(), &set).await?
-            }
+            let set = stateful_set(&id, repo, branch, None, &spec);
+            self.sets().create(&PostParams::default(), &set).await?
+        } else if let Some(app) = self.apps.get(repo.host()) {
+            let set = stateful_set(&id, repo, branch, Some(access), &spec);
+            self.create_with_token(app, repo, access, &set).await?
+        } else {
+            return Err(Error::NoToken(repo.clone()));
         };
         self.metrics.started(&id);
         if let Some(docker) = spec.docker() {
@@ -225,7 +253,7 @@ impl Sessions {
 
     async fn create_with_token(
         &self,
-        app: &App,
+        app: &Arc<App>,
         repo: &Repo,
         access: Access,
         set: &StatefulSet,
@@ -249,7 +277,7 @@ impl Sessions {
             revoke(app, &id, &token).await;
             return Err(err.into());
         }
-        self.keep(&id, token);
+        self.keep(&id, app, token);
         Ok(set)
     }
 
@@ -279,7 +307,9 @@ impl Sessions {
 
     /// Gives every session whose token is nearly over a new one, once.
     pub async fn renew_tokens(&self) {
-        let Some(app) = &self.app else { return };
+        if self.apps.is_empty() {
+            return;
+        }
         let running = match self.sets().list(&ours()).await {
             Ok(sets) => sets.iter().map(ResourceExt::name_any).collect(),
             Err(err) => {
@@ -289,24 +319,24 @@ impl Sessions {
         };
         let known: Vec<_> = self.tokens().keys().cloned().collect();
         for id in running.into_iter().chain(known).collect::<BTreeSet<_>>() {
-            if let Err(err) = self.renew_token(app, &id).await {
-                tracing::warn!(%id, "could not renew the GitHub token, trying again soon: {err}");
+            if let Err(err) = self.renew_token(&id).await {
+                tracing::warn!(%id, "could not renew the token, trying again soon: {err}");
             }
         }
     }
 
-    async fn renew_token(&self, app: &App, id: &str) -> Result<(), Error> {
+    async fn renew_token(&self, id: &str) -> Result<(), Error> {
         let changing = self.changing.lock().await;
         let set = self.sets().get_opt(id).await?;
         let Some(set) = set.filter(|set| set.meta().deletion_timestamp.is_none()) else {
             let tokens = self.take_tokens(id);
             drop(changing);
-            revoke_all(app, id, &tokens).await;
+            revoke_all(id, &tokens).await;
             return Ok(());
         };
-        let fresh = |tokens: &Vec<Token>| {
+        let fresh = |tokens: &Vec<Minted>| {
             let newest = tokens.last();
-            newest.is_some_and(|token| !token.expires_within(RENEW_BEFORE))
+            newest.is_some_and(|minted| !minted.token.expires_within(RENEW_BEFORE))
         };
         let Some(access) = access(&set) else {
             return Ok(());
@@ -315,28 +345,35 @@ impl Sessions {
             return Ok(());
         }
         let repo = set.annotations().get(REPO).map_or("", String::as_str);
-        let token = app.token(&repo.parse()?, access).await?;
+        let repo: Repo = repo.parse()?;
+        let Some(app) = self.apps.get(repo.host()) else {
+            return Ok(());
+        };
+        let token = app.token(&repo, access).await?;
         if let Err(err) = self.write_token(&set, &token).await {
             revoke(app, id, &token).await;
             return Err(err.into());
         }
-        self.keep(id, token);
-        tracing::info!(%id, "GitHub token renewed");
+        self.keep(id, app, token);
+        tracing::info!(%id, "token renewed");
         Ok(())
     }
 
-    fn keep(&self, id: &str, token: Token) {
+    fn keep(&self, id: &str, app: &Arc<App>, token: Token) {
         let mut tokens = self.tokens();
         let tokens = tokens.entry(id.to_owned()).or_default();
-        tokens.retain(|token| !token.expires_within(Duration::ZERO));
-        tokens.push(token);
+        tokens.retain(|minted| !minted.token.expires_within(Duration::ZERO));
+        tokens.push(Minted {
+            token,
+            app: app.clone(),
+        });
     }
 
-    fn take_tokens(&self, id: &str) -> Vec<Token> {
+    fn take_tokens(&self, id: &str) -> Vec<Minted> {
         self.tokens().remove(id).unwrap_or_default()
     }
 
-    fn tokens(&self) -> sync::MutexGuard<'_, BTreeMap<String, Vec<Token>>> {
+    fn tokens(&self) -> sync::MutexGuard<'_, BTreeMap<String, Vec<Minted>>> {
         self.tokens
             .lock()
             .unwrap_or_else(sync::PoisonError::into_inner)
@@ -412,9 +449,7 @@ impl Sessions {
         };
         self.metrics.stopped(id, discard_work);
         tracing::info!(%id, discard_work, "session stopped");
-        if let Some(app) = &self.app {
-            revoke_all(app, id, &tokens).await;
-        }
+        revoke_all(id, &tokens).await;
         Ok(())
     }
 
@@ -440,8 +475,8 @@ impl Sessions {
     }
 }
 
-async fn revoke_all(app: &App, id: &str, tokens: &[Token]) {
-    for token in tokens {
+async fn revoke_all(id: &str, tokens: &[Minted]) {
+    for Minted { token, app } in tokens {
         revoke(app, id, token).await;
     }
 }
@@ -449,7 +484,7 @@ async fn revoke_all(app: &App, id: &str, tokens: &[Token]) {
 /// A token that can't be revoked is over within the hour anyway.
 async fn revoke(app: &App, id: &str, token: &Token) {
     if let Err(err) = app.revoke(token).await {
-        tracing::warn!(%id, "could not revoke a GitHub token: {err}");
+        tracing::warn!(%id, "could not revoke a token: {err}");
     }
 }
 

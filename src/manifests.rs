@@ -17,9 +17,9 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
 use kube::{Resource, ResourceExt};
 use serde_json::json;
 
-use crate::config::{Docker, SessionSpec, Skills};
+use crate::config::{Docker, HostKind, SessionSpec, Skills};
 use crate::github::Access;
-use crate::session::{Branch, Repo, engine_name};
+use crate::session::{Branch, GITHUB, Repo, engine_name};
 
 pub const MANAGED_BY: &str = "app.kubernetes.io/managed-by";
 pub const NAME: &str = "app.kubernetes.io/name";
@@ -36,7 +36,7 @@ pub const CONTAINER: &str = "session";
 
 const HOME: &str = "/home/agent";
 const LOGIN: &str = "/login";
-const GITHUB: &str = "/run/berth/github";
+const TOKEN_DIR: &str = "/run/berth/github";
 /// A directory for the token of each repository with skills that has one.
 const SKILL_TOKENS: &str = "/run/berth/skills";
 const TOKEN_KEY: &str = "token";
@@ -149,13 +149,13 @@ fn mount_token(pod: &mut PodSpec, id: &str) {
             .get_or_insert_default()
             .push(VolumeMount {
                 name: "github".to_owned(),
-                mount_path: GITHUB.to_owned(),
+                mount_path: TOKEN_DIR.to_owned(),
                 read_only: Some(true),
                 ..VolumeMount::default()
             });
         container.env.get_or_insert_default().push(EnvVar {
             name: "BERTH_GITHUB_TOKEN_FILE".to_owned(),
-            value: Some(format!("{GITHUB}/{TOKEN_KEY}")),
+            value: Some(format!("{TOKEN_DIR}/{TOKEN_KEY}")),
             value_from: None,
         });
     }
@@ -484,7 +484,7 @@ fn env(repo: &Repo, branch: Option<&Branch>, spec: &SessionSpec) -> Vec<EnvVar> 
     vars.extend([
         var("HOME", HOME),
         var("CLAUDE_SECURESTORAGE_CONFIG_DIR", LOGIN),
-        var("BERTH_REPO", &repo.to_string()),
+        var("BERTH_REPO", repo.path()),
         var("BERTH_PERMISSION_MODE", &spec.permission_mode),
     ]);
     let optional = [
@@ -497,8 +497,20 @@ fn env(repo: &Repo, branch: Option<&Branch>, spec: &SessionSpec) -> Vec<EnvVar> 
             .into_iter()
             .filter_map(|(name, value)| Some(var(name, &value?))),
     );
-    vars.extend(spec.github_token_secret.as_ref().map(|secret| EnvVar {
-        name: "GH_TOKEN".to_owned(),
+    let token = token_var(repo, spec.kind);
+    if repo.host() != GITHUB {
+        let tool = match spec.kind {
+            HostKind::GitHub => "GH_HOST",
+            HostKind::GitLab => "GITLAB_HOST",
+        };
+        vars.extend([
+            var("BERTH_GIT_HOST", repo.host()),
+            var("BERTH_GIT_TOKEN_VAR", token),
+            var(tool, repo.host()),
+        ]);
+    }
+    vars.extend(spec.token_secret.as_ref().map(|secret| EnvVar {
+        name: token.to_owned(),
         value: None,
         value_from: Some(EnvVarSource {
             secret_key_ref: Some(SecretKeySelector {
@@ -510,6 +522,17 @@ fn env(repo: &Repo, branch: Option<&Branch>, spec: &SessionSpec) -> Vec<EnvVar> 
         }),
     }));
     vars
+}
+
+/// The variable in which `gh` or `glab` looks for the token of this host.
+fn token_var(repo: &Repo, kind: HostKind) -> &'static str {
+    match kind {
+        HostKind::GitLab => "GITLAB_TOKEN",
+        HostKind::GitHub if repo.host() == GITHUB || repo.host().ends_with(".ghe.com") => {
+            "GH_TOKEN"
+        }
+        HostKind::GitHub => "GH_ENTERPRISE_TOKEN",
+    }
 }
 
 fn home_claim(spec: &SessionSpec) -> PersistentVolumeClaim {
@@ -640,6 +663,52 @@ session:
                 .contains_key(BRANCH)
         );
         assert_eq!(env(&set, "BERTH_BRANCH"), None);
+    }
+
+    fn vars_on(repo: &str, host: &str) -> BTreeMap<String, String> {
+        let repo: Repo = repo.parse().unwrap();
+        let spec = Config::parse(&format!("{CONFIG}gitHosts: {{ {host} }}"));
+        let spec = spec.unwrap().session_for(&repo);
+        let set = stateful_set("x", &repo, None, None, &spec);
+        assert_eq!(set.annotations()[REPO], repo.to_string());
+        let vars = container(&set).env.unwrap().into_iter();
+        vars.map(|var| {
+            let secret = var.value_from.and_then(|from| from.secret_key_ref);
+            let value = secret.map(|secret| format!("from {}", secret.name));
+            (var.name, value.or(var.value).unwrap())
+        })
+        .collect()
+    }
+
+    #[test]
+    fn a_session_on_another_host_has_only_the_token_of_that_host() {
+        let gitlab = "git.test: { type: gitlab, tokenSecret: { name: other, key: token } }";
+        let github = &gitlab.replace("gitlab", "github");
+        let cloud = &github.replace("git.test", "acme.ghe.com");
+        for (repo, host, tool, token) in [
+            ("git.test/a/b/c", gitlab, "GITLAB_HOST", "GITLAB_TOKEN"),
+            ("git.test/a/b", github, "GH_HOST", "GH_ENTERPRISE_TOKEN"),
+            ("acme.ghe.com/a/b", cloud, "GH_HOST", "GH_TOKEN"),
+        ] {
+            let vars = vars_on(repo, host);
+            let (name, path) = repo.split_once('/').unwrap();
+            assert_eq!(vars["BERTH_REPO"], path);
+            assert_eq!(vars["BERTH_GIT_HOST"], name);
+            assert_eq!(vars["BERTH_GIT_TOKEN_VAR"], token);
+            assert_eq!(vars[tool], name);
+            assert_eq!(vars[token], "from other");
+            let tokens = vars.values().filter(|value| value.starts_with("from "));
+            assert_eq!(tokens.count(), 1, "{vars:?}");
+        }
+    }
+
+    #[test]
+    fn sessions_on_github_dont_change_when_there_are_other_hosts() {
+        let vars = vars_on("octo/harbor", "gitlab.com: { type: gitlab }");
+        assert_eq!(vars["GH_TOKEN"], "from github");
+        for name in ["BERTH_GIT_HOST", "BERTH_GIT_TOKEN_VAR", "GH_HOST"] {
+            assert!(!vars.contains_key(name), "{name}");
+        }
     }
 
     #[test]

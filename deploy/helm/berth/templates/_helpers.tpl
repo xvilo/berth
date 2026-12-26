@@ -42,6 +42,47 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 {{- end }}
 
+{{- define "berth.app" -}}
+clientId: {{ kindIs "float64" .app.clientId | ternary (int64 .app.clientId) .app.clientId | quote }}
+privateKeyFile: {{ .dir }}/private-key.pem
+{{- with .app.apiUrl }}
+apiUrl: {{ . | quote }}
+{{- end }}
+{{- end }}
+
+{{/*
+The Apps on other hosts, as JSON: where the key of each is, and in which Secret.
+The number is that of the host, since a mountPath can't hold every host.
+*/}}
+{{- define "berth.hostApps" -}}
+{{- $hosts := default dict .Values.session.gitHosts }}
+{{- $apps := dict }}
+{{- range $i, $name := keys $hosts | sortAlpha }}
+{{- $host := default dict (get $hosts $name) }}
+{{- $app := default dict $host.app }}
+{{- if not (has $host.type (list "github" "gitlab")) }}
+{{- fail (printf "session.gitHosts: the type of %s has to be github or gitlab" $name) }}
+{{- end }}
+{{- if and (eq $host.type "github") (contains ":" (trimSuffix ":443" $name)) }}
+{{- fail (printf "session.gitHosts: %s has a port, which works with GitLab only" $name) }}
+{{- end }}
+{{- if or $app.clientId $app.existingSecret }}
+{{- if ne $host.type "github" }}
+{{- fail (printf "session.gitHosts: %s has an app, which only GitHub has" $name) }}
+{{- end }}
+{{- if $host.existingSecret }}
+{{- fail (printf "session.gitHosts: set either existingSecret or app for %s, not both" $name) }}
+{{- end }}
+{{- if not (and $app.clientId $app.existingSecret) }}
+{{- fail (printf "session.gitHosts: the app of %s needs both clientId and existingSecret" $name) }}
+{{- end }}
+{{- $_ := set $apps $name (dict "volume" (printf "git-app-%d" $i) "dir" (printf "/etc/berth-git-apps/%d" $i)
+    "secret" $app.existingSecret "key" (default "private-key.pem" $app.key)) }}
+{{- end }}
+{{- end }}
+{{- toJson $apps }}
+{{- end }}
+
 {{/* Not empty when some sessions get a Docker engine. */}}
 {{- define "berth.usesDocker" -}}
 {{- $docker := default dict .Values.session.docker }}
@@ -67,17 +108,14 @@ session:
   loginClaim: {{ include "berth.loginClaim" $ }}
   {{- if include "berth.usesApp" $ }}
   githubApp:
-    {{- with .github.app }}
-    clientId: {{ kindIs "float64" .clientId | ternary (int64 .clientId) .clientId | quote }}
-    privateKeyFile: {{ include "berth.appKeyDir" $ }}/private-key.pem
-    {{- with .apiUrl }}
-    apiUrl: {{ . | quote }}
-    {{- end }}
-    {{- end }}
+    {{- include "berth.app" (dict "app" .github.app "dir" (include "berth.appKeyDir" $)) | nindent 4 }}
   {{- else }}
+  {{- $github := default dict .github }}
+  {{- if or $github.existingSecret (not .gitHosts) }}
   githubTokenSecret:
-    name: {{ required "session.github.existingSecret or session.github.app is needed" .github.existingSecret }}
-    key: {{ .github.key }}
+    name: {{ required "session.github.existingSecret, session.github.app or session.gitHosts is needed" $github.existingSecret }}
+    key: {{ $github.key }}
+  {{- end }}
   {{- end }}
   volumeSize: {{ .volume.size }}
   {{- with .volume.storageClass }}
@@ -113,5 +151,20 @@ session:
   {{- end }}
   {{- end }}
   {{- end }}
+{{- with .Values.session.gitHosts }}
+{{- $apps := include "berth.hostApps" $ | fromJson }}
+gitHosts:
+  {{- range $name, $host := . }}
+  {{ $name | quote }}:
+    type: {{ $host.type }}
+    {{- with $host.existingSecret }}
+    tokenSecret: { name: {{ . | quote }}, key: {{ default "token" $host.key | quote }} }
+    {{- end }}
+    {{- with get $apps $name }}
+    app:
+      {{- include "berth.app" (dict "app" $host.app "dir" .dir) | nindent 6 }}
+    {{- end }}
+  {{- end }}
+{{- end }}
 rules: {{ toJson .Values.rules }}
 {{- end }}
