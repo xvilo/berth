@@ -1,6 +1,6 @@
 #!/bin/bash
-# Checks what the chart renders for both ways to log in to GitHub, and for
-# metrics on and off. Needs helm, jq and yq.
+# Checks what the chart renders for both ways to log in to GitHub, for
+# other git hosts, and for metrics on and off. Needs helm, jq and yq.
 set -uo pipefail
 cd "$(dirname "$0")/berth" || exit
 failed=0
@@ -108,5 +108,38 @@ says "one kind is enough" "$one" b .session.skills.text.a
 check "values from before skills still work" render -f ci/test-values.yaml --set session.skills=null
 check_json "skills take no more rights in the cluster" "$skills$off" \
     'map(select(.kind == "Role").rules) | length == 2 and .[0] == .[1]'
+
+hosts=$(render_json -f ci/hosts-values.yaml) || exit
+says "no other hosts unless asked, which an older berth wouldn't know" "$off" null .gitHosts
+says "GitLab reaches berth's config" "$hosts" gitlab '.gitHosts["gitlab.com"].type'
+says "with its token" "$hosts" gitlab-token '.gitHosts["gitlab.com"].tokenSecret.name'
+says "which is under token unless it says otherwise" "$hosts" "token pat" \
+    '[.gitHosts["gitlab.com", "git.example.com:8443"].tokenSecret.key] | join(" ")'
+says "GitHub Enterprise can have an App" "$hosts" 1234567 '.gitHosts["github.example.com"].app.clientId'
+says "a host can have no token of its own" "$hosts" null '.gitHosts["gitlab.example.org"].tokenSecret'
+says "github.com can be left out" "$hosts" "null null" '[.session.githubTokenSecret, .session.githubApp] | join(" ") | sub("^ $", "null null")'
+says "a rule has a token for any host" "$hosts" my-project '.rules[0].tokenSecret.name'
+keys=$(jq -sr "$config" <<<"$hosts" | yq -o json -I 0 '[.gitHosts[].app.privateKeyFile | select(. != null)]')
+check_json "each App's key is mounted where the config says" "$hosts" \
+    "[($container.volumeMounts[] | select(.name | startswith(\"git-app\")).mountPath + \"/private-key.pem\")] | sort == ($keys | sort) and length == 2"
+check_json "each key comes from its own Secret" "$hosts" \
+    "$container as \$c | map(select(.kind == \"Deployment\"))[0].spec.template.spec.volumes
+        | map(select(.name | startswith(\"git-app\")).secret | [.secretName, .items[0].key]) | sort
+        == [[\"acme-app\", \"key.pem\"], [\"example-app\", \"private-key.pem\"]]"
+check_json "an App on any host may write Secrets, not read them" "$hosts" \
+    'map(select(.kind == "Role"))[0].rules | map(select(.resources == ["secrets"]).verbs) == [["create", "update"]]'
+gitlab=$(render_json -f ci/test-values.yaml --set session.gitHosts.gitlab\\.com.type=gitlab) || exit
+check_json "a host with a token takes no more rights" "$gitlab$off" \
+    'map(select(.kind == "Role").rules) | length == 2 and .[0] == .[1]'
+check "values from before other hosts still work" render -f ci/test-values.yaml --set session.gitHosts=null
+wrong() {
+    check "$1 is an error" grep -q "session.gitHosts: .*a.test" \
+        <(render -f ci/test-values.yaml -f - <<<"session: { gitHosts: { a.test: { $2 } } }" 2>&1)
+}
+wrong "a host without a type" "existingSecret: a"
+wrong "an unknown type" "type: gitea"
+wrong "an App on GitLab" "type: gitlab, app: { clientId: a, existingSecret: a }"
+wrong "an App and a token on one host" "type: github, existingSecret: a, app: { clientId: a, existingSecret: a }"
+wrong "an App without a key on another host" "type: github, app: { clientId: a }"
 
 exit $failed

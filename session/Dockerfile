@@ -18,6 +18,19 @@ RUN arch=$(dpkg --print-architecture) \
         docker-buildx-plugin docker-ce-cli docker-compose-plugin \
     && rm -rf /var/lib/apt/lists/*
 
+# GitLab has no apt repository for it.
+ARG GLAB_VERSION=1.141.0
+RUN arch=$(dpkg --print-architecture) \
+    && case "$arch" in \
+        amd64) sum=c9891fa7d9a5c8a68dfc5e2434f0dac48351ac2b7bfd4b00a4d7a5538bae5ed9 ;; \
+        arm64) sum=b840bc54c48c068986be17af7f6a84b05c5d3a16ffa6855587badff9af864b3e ;; \
+    esac \
+    && curl -fsSL --retry 3 -o /tmp/glab.deb \
+        "https://gitlab.com/gitlab-org/cli/-/releases/v$GLAB_VERSION/downloads/glab_${GLAB_VERSION}_linux_$arch.deb" \
+    && echo "$sum  /tmp/glab.deb" | sha256sum -c - \
+    && dpkg -i /tmp/glab.deb \
+    && rm /tmp/glab.deb
+
 RUN usermod --login agent --home /home/agent --move-home vscode \
     && groupmod --new-name agent vscode \
     && sed 's/vscode/agent/g' /etc/sudoers.d/vscode > /etc/sudoers.d/agent \
@@ -28,9 +41,11 @@ COPY berth-ports berth-session gh /usr/local/bin/
 
 # Claude Code and mise's tools live in the home volume, so they stay across
 # restarts and can update themselves. The volume can move to a node with another
-# architecture, so mise keeps the tools for each apart.
+# architecture, so mise keeps the tools for each apart. There are no SSH keys, which
+# is what glab uses for git by default.
 ARG TARGETARCH
 ENV HOME=/home/agent \
+    GLAB_GIT_PROTOCOL=https \
     MISE_DATA_DIR=/home/agent/.local/share/mise-$TARGETARCH \
     PATH=/home/agent/.local/bin:/home/agent/.local/share/mise-$TARGETARCH/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WORKDIR /home/agent

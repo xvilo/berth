@@ -1,6 +1,6 @@
 apiVersion: v2
 name: berth
-description: Claude Code Remote Control sessions, one pod per GitHub repository.
+description: Claude Code Remote Control sessions, one pod per git repository.
 type: application
 # Both are set from the git tag when the chart is published.
 version: 0.3.1

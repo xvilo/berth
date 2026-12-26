@@ -30,12 +30,17 @@ esac
 
 step "the tools run on $arch"
 docker run --rm --entrypoint bash "$image" -ec '
-    git --version; gh --version; jq --version; rg --version; mise --version; cc --version
+    git --version; gh --version; glab --version; jq --version; rg --version; mise --version; cc --version
     docker --version; docker buildx version; docker compose version; socat -V' >/dev/null
 [ "$(docker run --rm --entrypoint uname "$image" -m)" = $machine ] || fail "not running as $machine"
 docker run --rm --entrypoint bash "$image" -ec "
     [ \"\$MISE_DATA_DIR\" = ~/.local/share/mise-$arch ]
     [[ :\$PATH: == *:\$MISE_DATA_DIR/shims:* ]]" || fail "mise's tools aren't kept per architecture"
+
+step "gh takes the token of another host, and only there"
+gh_token() { docker run --rm --entrypoint gh -e GH_HOST=git.test -e GH_ENTERPRISE_TOKEN=one "$image" auth token "$@"; }
+[ "$(gh_token)" = one ] || fail "no token"
+if gh_token --hostname github.com; then fail "github.com gets it too"; fi
 
 step "a new volume gets Claude Code"
 skills='{"text": [], "plugins": [{"marketplace": "anthropics/skills", "install": ["document-skills"]}], "repos": [

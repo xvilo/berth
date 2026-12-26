@@ -3,6 +3,7 @@ kind: Deployment
 metadata:
   name: {{ include "berth.fullname" . }}
   labels: {{- include "berth.labels" . | nindent 4 }}
+{{- $hostApps := include "berth.hostApps" . | fromJson }}
 spec:
   # The session limit is checked in memory, so there is never a second one.
   replicas: 1
@@ -71,6 +72,11 @@ spec:
               mountPath: {{ include "berth.appKeyDir" . }}
               readOnly: true
             {{- end }}
+            {{- range $hostApps }}
+            - name: {{ .volume }}
+              mountPath: {{ .dir }}
+              readOnly: true
+            {{- end }}
       volumes:
         - name: config
           configMap:
@@ -81,6 +87,14 @@ spec:
             secretName: {{ .Values.session.github.app.existingSecret }}
             items:
               - key: {{ .Values.session.github.app.key }}
+                path: private-key.pem
+        {{- end }}
+        {{- range $hostApps }}
+        - name: {{ .volume }}
+          secret:
+            secretName: {{ .secret }}
+            items:
+              - key: {{ .key }}
                 path: private-key.pem
         {{- end }}
       {{- with .Values.nodeSelector }}

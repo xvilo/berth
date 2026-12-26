@@ -74,7 +74,7 @@ fn state_label(state: Option<State>) -> &'static str {
 fn outcome(err: &Error) -> &'static str {
     match err {
         Error::InvalidName(_) => "invalid",
-        Error::NotAllowed(_) => "not_allowed",
+        Error::NotAllowed(_) | Error::UnknownHost { .. } | Error::NoToken(_) => "not_allowed",
         Error::LimitReached(_) => "limit_reached",
         Error::StillStopping(_) => "still_stopping",
         Error::NotFound(_) => "not_found",

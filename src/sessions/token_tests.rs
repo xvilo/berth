@@ -259,3 +259,95 @@ async fn no_error_shows_a_token() {
     let err = world.start("octo/a", Access::Write).await.unwrap_err();
     assert!(!format!("{err} {err:?}").contains("ghs_"), "{err:?}");
 }
+
+/// An App on github.com and another on a server of a company, and GitLab with a
+/// fixed token.
+fn berth_on_three(kube: &Fake, github: &FakeGitHub, company: &FakeGitHub) -> Sessions {
+    let app = |url: &str| {
+        format!("{{ clientId: {CLIENT_ID}, privateKeyFile: {KEY_FILE}, apiUrl: '{url}' }}")
+    };
+    let config = format!(
+        "
+allowedRepos: ['octo/*', 'git.test/octo/*', 'gitlab.com/**', 'bare.test/**']
+session:
+  image: session:1
+  loginClaim: berth-login
+  githubApp: {}
+  volumeSize: 20Gi
+gitHosts:
+  git.test: {{ type: github, app: {} }}
+  gitlab.com: {{ type: gitlab, tokenSecret: {{ name: gitlab, key: token }} }}
+  bare.test: {{ type: gitlab }}
+",
+        app(&github.url),
+        app(&company.url)
+    );
+    let config = Config::parse(&config).unwrap();
+    Sessions::new(config, kube.client(), "berth", Arc::new(kube.clone())).unwrap()
+}
+
+#[tokio::test]
+async fn each_host_has_its_own_app() {
+    let kube = Fake::default();
+    let github = FakeGitHub::start(&["octo/a"]).await;
+    let company = FakeGitHub::start(&["octo/b", "octo/a"]).await;
+    let mut sessions = berth_on_three(&kube, &github, &company);
+    let mut ids = Vec::new();
+    for name in ["octo/a", "git.test/octo/a"] {
+        let repo = name.parse().unwrap();
+        let session = sessions.start(&repo, None, Access::Write).await.unwrap();
+        assert_eq!(session.repo, name);
+        ids.push(session.id);
+    }
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!((github.minted().len(), company.minted().len()), (1, 1));
+    // A server may not know the version that github.com has.
+    assert!(github.version().is_some());
+    assert_eq!(company.version(), None);
+
+    sessions = berth_on_three(&kube, &github, &company);
+    sessions.renew_tokens().await;
+    assert_eq!((github.minted().len(), company.minted().len()), (2, 2));
+
+    sessions.stop(&ids[1], true).await.unwrap();
+    assert_eq!(company.revoked(), ["ghs_1"]);
+    assert_eq!(github.revoked().len(), 0);
+}
+
+#[tokio::test]
+async fn a_host_without_an_app_uses_its_fixed_token() {
+    let kube = Fake::default();
+    let github = FakeGitHub::start(&[]).await;
+    let sessions = berth_on_three(&kube, &github, &github);
+    let start = |name: &str, access| {
+        let repo: Repo = name.parse().unwrap();
+        let sessions = &sessions;
+        async move { sessions.start(&repo, None, access).await }
+    };
+    let session = start("gitlab.com/a/b/c", Access::Write).await.unwrap();
+    assert_eq!(
+        (session.repo.as_str(), session.access),
+        ("gitlab.com/a/b/c", None)
+    );
+
+    let result = start("gitlab.com/a/d", Access::Read).await;
+    assert!(
+        matches!(result, Err(Error::AccessNotLimited(_))),
+        "{result:?}"
+    );
+    let result = start("git.test/octo/sub/a", Access::Write).await;
+    assert!(matches!(result, Err(Error::InvalidName(_))), "{result:?}");
+    let result = start("bare.test/a/b", Access::Write).await;
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "berth has no token for a/b on bare.test"
+    );
+    let result = start("group/sub/app", Access::Write).await;
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "berth doesn't know the host of group/sub/app; \
+         it knows github.com, bare.test, git.test, gitlab.com"
+    );
+    assert_eq!(kube.count(), 1);
+    assert_eq!(github.minted().len(), 0);
+}
