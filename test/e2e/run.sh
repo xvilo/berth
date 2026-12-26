@@ -90,10 +90,16 @@ session:
   github: { existingSecret: github }
   volume: { size: 100Mi }
   resources: { requests: { memory: 32Mi } }
+  skills:
+    repos: [{ repo: anthropics/skills, skills: [pdf], tokenSecret: { name: missing, key: token } }]
+    text: { cost: "\$(HOME) costs \$\$5" }
   docker:
     image: { repository: berth-docker, tag: e2e }
     storageSize: 5Gi
-rules: [{ repos: [me/docker], docker: true }]
+rules:
+  - repos: [me/docker]
+    docker: true
+    skills: { repos: [{ repo: anthropics/skills, skills: [docx] }] }
 login: { accessMode: ReadWriteOnce, size: 10Mi }
 metrics: { enabled: true }
 V
@@ -115,6 +121,11 @@ eventually metric_is 'berth_sessions{state="waiting_for_login"}' 1
 in_pod 'echo "{\"claudeAiOauth\":{\"accountUuid\":\"a\",\"organizationUuid\":\"o\"}}" >/login/.credentials.json'
 eventually state_is connected
 k wait --for=condition=Ready "pod/$id-0" --timeout 30s
+
+step "skills are there, and one without its token does no harm"
+in_pod 'grep -qxF "\$(HOME) costs \$\$5" ~/.claude/skills/cost/SKILL.md' || fail "not as it was written"
+in_pod '! [ -e ~/.claude/skills/pdf ]' || fail "got it without a token"
+k logs "$id-0" | grep -q "token for .* isn't there" || fail "didn't say so"
 
 step "the pod has no way into the cluster"
 in_pod '! [ -e /var/run/secrets/kubernetes.io ]' || fail "has a service account token"
@@ -157,6 +168,9 @@ tries=180 eventually docker_is ready
 eventually state_is connected
 [ "$(call list_sessions '{}' | jq '.structuredContent.sessions | length')" = 1 ] || fail "the engine counts as a session"
 k exec "$engine-0" -- sh -c '! grep -Eq "^ *0 +0 " /proc/self/uid_map' || fail "the engine is root on the node"
+
+step "a rule adds skills"
+in_pod '[ -s ~/.claude/skills/docx/SKILL.md ] && [ -e ~/.claude/skills/cost ]' || fail "not there"
 
 step "containers share the session's files"
 in_pod 'cd ~/src/docker && echo in >one && docker run --rm -v "$PWD:/app" alpine:3 sh -c "cat /app/one; echo out >/app/two"' |

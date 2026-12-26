@@ -1,0 +1,27 @@
+auth:
+  existingSecret: berth-auth
+allowedRepos: [my-user/*]
+session:
+  github:
+    existingSecret: github
+  skills:
+    plugins:
+      - { marketplace: anthropics/skills, install: [document-skills] }
+    repos:
+      - { repo: my-org/open-skills }
+      - repo: my-org/skills
+        ref: v1
+        path: team
+        skills: [review]
+        tokenSecret: { name: my-org-skills, key: token }
+    text:
+      changelog: |
+        ---
+        description: "Writes the changelog: use it before a release."
+        ---
+        # Changelog
+
+        List what changed since `$(git describe)`, as {{ "one" }} <line> each.
+rules:
+  - repos: [my-user/app]
+    skills: { repos: [{ repo: my-org/app-skills }] }

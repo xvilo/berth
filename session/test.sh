@@ -47,6 +47,7 @@ S
 echo "claude $*" >>"$FAKE/calls"
 case "$1" in
     auth) [ -e "$CLAUDE_SECURESTORAGE_CONFIG_DIR/.credentials.json" ] ;;
+    plugin) [ "$3" != bad ] || { echo Installing; echo "✘ no such plugin"; exit 1; } ;;
     remote-control)
         pwd -P >"$FAKE/cwd"
         trap 'sleep 0.3; echo "Environment preserved."; echo "signed off" >>"$FAKE/calls"; exit 0' TERM
@@ -287,6 +288,101 @@ check "ends with an error when the installer leaves nothing that runs" fails
 setup broken
 mkdir -p "$dir/home/src/harbor"
 check "status fails when git can't tell what is unsaved" not session status
+
+setup skills
+login
+skills="$dir/home/.claude/skills"
+# Repositories with skills, as lines of "repository directory".
+while read -r name at; do
+    [ -d "$dir/$name" ] || git init -q -b main "$dir/$name"
+    mkdir -p "$dir/$name/$at"
+    echo "$name $at" >"$dir/$name/$at/SKILL.md"
+done <<'S'
+many skills/one
+many skills/group/two
+many skills/one/examples/inner
+many template
+many extra/three
+single .
+S
+commit() { git -C "$1" add -A && git -C "$1" -c user.name=t -c user.email=t@example.test commit -q -m x; }
+commit "$dir/many" && commit "$dir/single"
+git -C "$dir/many" tag v1
+repo_with() { jq -nc --arg url "$1" --argjson more "$2" '{url: $url, ref: null, path: null, skills: [], tokenFile: null} + $more'; }
+with_skills() {
+    local all=$1
+    shift
+    rm -f "$dir/run/state"
+    launch="exec" run BERTH_SKILLS="$all" "$@" "$here/berth-session" run >"$dir/log" 2>&1 &
+    session=$!
+    eventually state_is connected
+}
+no_more() { kill $session; wait $session 2>/dev/null; }
+linked() { (cd "$skills" && echo *); }
+text() { [ "$(cat "$skills/$1/SKILL.md")" = "$2" ]; }
+
+mkdir -p "$skills/mine"
+echo mine >"$skills/mine/SKILL.md"
+all=$(jq -nc --argjson many "$(repo_with "$dir/many" '{}')" --argjson single "$(repo_with "$dir/single" '{}')" \
+    '{text: ["cost", "mine"], repos: [$many, $single],
+        plugins: [{marketplace: "anthropics/skills", install: ["document-skills@anthropic-agent-skills", "bad"]}]}')
+with_skills "$all" BERTH_SKILL_TEXT_0=$'---\nname: cost\n---\nIt is $5' BERTH_SKILL_TEXT_1=other
+check "a session with skills connects" state_is connected
+check "they are all there, without what is inside another" test "$(linked)" = "cost mine one single two"
+check "text is kept as it is" text cost $'---\nname: cost\n---\nIt is $5'
+check "a repository can be a skill by itself" text single "single ."
+check "a skill that was there is left alone" text mine mine
+check "and the log says so" grep -q "already is a skill mine" "$dir/log"
+check "plugins come from their marketplace" grep -qx \
+    "claude plugin install document-skills --marketplace anthropics/skills" "$dir/calls"
+check "one that fails doesn't stop the session" grep -q "could not add the plugin bad .*✘ no such plugin" "$dir/log"
+no_more
+
+rm "$dir/many/skills/one/SKILL.md"
+echo new >"$dir/many/skills/group/two/SKILL.md"
+commit "$dir/many"
+with_skills "$all" BERTH_SKILL_TEXT_0=a BERTH_SKILL_TEXT_1=b
+check "a restart gets what is new, and drops what is gone" test "$(linked)" = "cost inner mine single two"
+check "with the new text" text two new
+no_more
+mv "$dir/many" "$dir/gone"
+with_skills "$all" BERTH_SKILL_TEXT_0=a BERTH_SKILL_TEXT_1=b
+check "a repository that can't be reached leaves the last ones" text two new
+check "and the log says that too" grep -q "using those of last time" "$dir/log"
+no_more
+mv "$dir/gone" "$dir/many"
+
+only() { jq -nc --argjson repo "$(repo_with "$dir/many" "$1")" '{text: [], repos: [$repo], plugins: []}'; }
+with_skills "$(only '{"ref": "v1", "skills": ["one", "nope"]}')"
+check "a tag and a choice of skills" test "$(linked)" = "mine one"
+check "a skill that isn't there is in the log" grep -q "no skill nope" "$dir/log"
+no_more
+with_skills "$(only "{\"ref\": \"$(git -C "$dir/many" rev-parse v1)\", \"path\": \"extra/\"}")"
+check "a commit and a directory" test "$(linked)" = "mine three"
+no_more
+
+# Asks for a login, and keeps what it gets.
+cat >"$dir/private" <<'S'
+#!/bin/bash
+while IFS= read -r line && [ "${#line}" -gt 1 ]; do
+    case "$line" in [Aa]uthorization:*) echo "$line" >>"$FAKE/logins" ;; esac
+done
+printf 'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="x"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+S
+chmod +x "$dir/private"
+port=$((25000 + $$ % 5000))
+FAKE="$dir" socat "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork" EXEC:"$dir/private" 2>/dev/null &
+service=$!
+echo s3cret >"$dir/token"
+private() { repo_with "http://127.0.0.1:$port/a/private.git" "{\"tokenFile\": \"$1\"}"; }
+with_skills "$(jq -nc --argjson a "$(private "$dir/token")" --argjson b "$(private "$dir/none")" \
+    '{text: ["cost"], repos: [$a, $b], plugins: []}')" BERTH_SKILL_TEXT_0=a
+check "a private repository gets its own token" grep -q "Basic $(printf 'x-access-token:s3cret' | base64)" "$dir/logins"
+check "a missing token is in the log" grep -q "token for .* isn't there" "$dir/log"
+check "a token isn't" not grep -rq s3cret "$dir/log" "$dir/home"
+check "and the session has its other skills" test "$(linked)" = "cost mine"
+no_more
+kill $service
 
 # Containers are lines "port protocol" in $FAKE/containers, and $FAKE/events is
 # where Docker says that something changed.

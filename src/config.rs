@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use k8s_openapi::api::core::v1::ResourceRequirements;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::session::Repo;
 
@@ -19,6 +19,8 @@ pub enum ConfigError {
     GitHubAuth,
     #[error("a rule turns docker on, but session.docker doesn't say which image to use")]
     NoDocker,
+    #[error("skills: {0}")]
+    Skills(String),
     #[error("githubApp needs a clientId, and an apiUrl that starts with https:// or http://")]
     GitHubApp,
 }
@@ -78,6 +80,8 @@ pub struct SessionSpec {
     pub node_selector: BTreeMap<String, String>,
     #[serde(default)]
     pub docker: Option<Docker>,
+    #[serde(default)]
+    pub skills: Skills,
 }
 
 impl SessionSpec {
@@ -100,6 +104,68 @@ pub struct Docker {
     pub storage_size: String,
     #[serde(default)]
     pub resources: ResourceRequirements,
+}
+
+/// Skills that a session gets besides those in its repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Skills {
+    #[serde(default)]
+    pub plugins: Vec<Plugins>,
+    #[serde(default)]
+    pub repos: Vec<SkillRepo>,
+    /// What is in SKILL.md, by the name of the skill.
+    #[serde(default)]
+    pub text: BTreeMap<String, String>,
+}
+
+/// What `claude plugin install <name> --marketplace <marketplace>` takes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Plugins {
+    pub marketplace: String,
+    pub install: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SkillRepo {
+    /// owner/name on GitHub, or an https:// address.
+    pub repo: String,
+    /// A branch, tag or commit.
+    #[serde(default, rename = "ref")]
+    pub git_ref: Option<String>,
+    /// Only look for skills in this directory.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Only these. All of them when empty.
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub token_secret: Option<SecretKey>,
+}
+
+impl SkillRepo {
+    #[must_use]
+    pub fn url(&self) -> String {
+        match self.repo.parse::<Repo>() {
+            Ok(repo) => format!("https://github.com/{repo}.git"),
+            Err(_) => self.repo.clone(),
+        }
+    }
+}
+
+impl Skills {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.plugins.is_empty() && self.repos.is_empty() && self.text.is_empty()
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.plugins.extend(other.plugins);
+        self.repos.extend(other.repos);
+        self.text.extend(other.text);
+    }
 }
 
 fn default_permission_mode() -> String {
@@ -139,18 +205,22 @@ struct Rule {
     env_from_secrets: Vec<String>,
     resources: Option<ResourceRequirements>,
     docker: Option<bool>,
+    #[serde(default)]
+    skills: Skills,
 }
 
 impl Config {
     pub fn parse(yaml: &str) -> Result<Self, ConfigError> {
         let file: ConfigFile = serde_yaml_ng::from_str(yaml)?;
         check_env(&file.session.env)?;
+        check_skills(&file.session.skills)?;
         check_github(&file.session)?;
         let rules = file
             .rules
             .into_iter()
             .map(|rule| {
                 check_env(&rule.env)?;
+                check_skills(&rule.skills)?;
                 if rule.docker == Some(true) && file.session.docker.is_none() {
                     return Err(ConfigError::NoDocker);
                 }
@@ -199,6 +269,7 @@ impl Rule {
         }
         spec.env.extend(self.env.clone());
         spec.env_from_secrets.extend(self.env_from_secrets.clone());
+        spec.skills.extend(self.skills.clone());
         spec
     }
 }
@@ -228,6 +299,69 @@ fn check_github(session: &SessionSpec) -> Result<(), ConfigError> {
         }
         _ => Err(ConfigError::GitHubAuth),
     }
+}
+
+/// Linux takes no environment variable of 128 KiB or more.
+const LONGEST_TEXT: usize = 100 * 1024;
+
+/// These become arguments and paths in the pod, where a mistake would only show
+/// up in the log of a session.
+fn check_skills(skills: &Skills) -> Result<(), ConfigError> {
+    let fail = |what: String| Err(ConfigError::Skills(what));
+    let is_word = |word: &str| {
+        !word.is_empty()
+            && !word.starts_with('-')
+            && !word.contains(|c: char| c.is_whitespace() || c.is_control())
+    };
+    for Plugins {
+        marketplace,
+        install,
+    } in &skills.plugins
+    {
+        if !is_word(marketplace) {
+            return fail(format!("{marketplace:?} is not a marketplace"));
+        }
+        if install.is_empty() {
+            return fail(format!("nothing to install from {marketplace}"));
+        }
+        if let Some(plugin) = install.iter().find(|plugin| !is_word(plugin)) {
+            return fail(format!("{plugin:?} is not a plugin"));
+        }
+    }
+    for source in &skills.repos {
+        let repo = &source.repo;
+        let is_url = repo.starts_with("https://") && is_word(repo);
+        if !is_url && repo.parse::<Repo>().is_err() {
+            return fail(format!(
+                "{repo:?} is not a repository, as owner/name or https://..."
+            ));
+        }
+        if source.git_ref.as_deref().is_some_and(|it| !is_word(it)) {
+            return fail(format!("the ref of {repo} is not one"));
+        }
+        let leaves = |path: &str| path.starts_with('/') || path.split('/').any(|part| part == "..");
+        if source.path.as_deref().is_some_and(leaves) {
+            return fail(format!("the path of {repo} has to be inside it"));
+        }
+    }
+    for (name, text) in &skills.text {
+        let is_name = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+        if !is_word(name) || name.len() > 64 || !name.chars().all(is_name) {
+            return fail(format!(
+                "{name:?} is not a name: use a-z, 0-9 and -, at most 64"
+            ));
+        }
+        if text.trim().is_empty() || text.contains('\0') {
+            return fail(format!("{name} has no text"));
+        }
+        if text.len() > LONGEST_TEXT {
+            return fail(format!(
+                "{name} is longer than {} KiB, put it in a repository",
+                LONGEST_TEXT / 1024
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_env(env: &BTreeMap<String, String>) -> Result<(), ConfigError> {
@@ -394,6 +528,73 @@ rules:
         assert_eq!(docker("", on), [true, false]);
         let off = "rules: [{ repos: [octo/a], docker: false }]";
         assert_eq!(docker("enabled: true, ", off), [false, true]);
+    }
+
+    #[test]
+    fn a_rule_adds_skills() {
+        let skills = |repos: &str| {
+            format!(
+                "  skills:
+    plugins: [{{ marketplace: anthropics/skills, install: [document-skills] }}]
+    repos: [{{ repo: 'git@github.com:my-org/skills.git' }}]
+    text: {{ greet: Say hello, bye: Say goodbye }}
+rules:
+  - repos: [{repos}]
+    skills:
+      repos: [{{ repo: 'https://git.example.test/a/b.git', ref: v1, path: x/y, skills: [z] }}]
+      text: {{ greet: Say hi }}
+"
+            )
+        };
+        assert!(config("").session.skills.is_empty());
+        let config = config(&skills("octo/a"));
+        let other = config.session_for(&repo("octo/b")).skills;
+        assert_eq!(
+            (other.repos.len(), other.text["greet"].as_str()),
+            (1, "Say hello")
+        );
+        let both = config.session_for(&repo("octo/a")).skills;
+        assert_eq!(both.plugins[0].install, ["document-skills"]);
+        let urls: Vec<_> = both.repos.iter().map(SkillRepo::url).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://github.com/my-org/skills.git",
+                "https://git.example.test/a/b.git"
+            ]
+        );
+        assert_eq!(both.text["greet"], "Say hi");
+        assert_eq!(both.text["bye"], "Say goodbye");
+    }
+
+    #[test]
+    fn mistakes_in_skills_are_errors_at_start() {
+        let long = format!("text: {{ a: {} }}", "x".repeat(LONGEST_TEXT + 1));
+        for skills in [
+            "plugins: [{ marketplace: a/b, install: [] }]",
+            "plugins: [{ marketplace: a/b }]",
+            "plugins: [{ marketplace: --help, install: [x] }]",
+            "plugins: [{ marketplace: a/b, install: ['x y'] }]",
+            "repos: [{ repo: skills }]",
+            "repos: [{ repo: 'git@example.test:a/b' }]",
+            "repos: [{ repo: 'http://example.test/a' }]",
+            "repos: [{ repo: a/b, ref: --upload-pack=x }]",
+            "repos: [{ repo: a/b, path: ../x }]",
+            "repos: [{ repo: a/b, path: /etc }]",
+            "repos: [{ repo: a/b, token: x }]",
+            "text: { ../x: hello }",
+            "text: { Greet: hello }",
+            "text: { greet: ' ' }",
+            "skill: []",
+            &long,
+        ] {
+            for yaml in [
+                format!("{SESSION}  skills: {{ {skills} }}\n"),
+                format!("{SESSION}rules: [{{ repos: [a/b], skills: {{ {skills} }} }}]\n"),
+            ] {
+                assert!(Config::parse(&yaml).is_err(), "{skills:.80}");
+            }
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ use k8s_openapi::api::apps::v1::{
 };
 use k8s_openapi::api::core::v1::{
     Affinity, AppArmorProfile, Capabilities, Container, EmptyDirVolumeSource, EnvFromSource,
-    EnvVar, EnvVarSource, ExecAction, PersistentVolumeClaim, PersistentVolumeClaimSpec,
+    EnvVar, EnvVarSource, ExecAction, KeyToPath, PersistentVolumeClaim, PersistentVolumeClaimSpec,
     PersistentVolumeClaimVolumeSource, PodAffinity, PodAffinityTerm, PodSecurityContext, PodSpec,
     PodTemplateSpec, Probe, SeccompProfile, Secret, SecretEnvSource, SecretKeySelector,
     SecretVolumeSource, SecurityContext, Volume, VolumeMount, VolumeResourceRequirements,
@@ -15,8 +15,9 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
 use kube::{Resource, ResourceExt};
+use serde_json::json;
 
-use crate::config::{Docker, SessionSpec};
+use crate::config::{Docker, SessionSpec, Skills};
 use crate::github::Access;
 use crate::session::{Branch, Repo, engine_name};
 
@@ -36,6 +37,8 @@ pub const CONTAINER: &str = "session";
 const HOME: &str = "/home/agent";
 const LOGIN: &str = "/login";
 const GITHUB: &str = "/run/berth/github";
+/// A directory for the token of each repository with skills that has one.
+const SKILL_TOKENS: &str = "/run/berth/skills";
 const TOKEN_KEY: &str = "token";
 const USER: i64 = 1000;
 /// Where the two pods of a session with Docker find each other's sockets. In
@@ -59,6 +62,9 @@ pub fn stateful_set(
     if let Some(access) = access {
         annotations.insert(ACCESS.to_owned(), access.as_str().to_owned());
         mount_token(&mut pod, id);
+    }
+    if !spec.skills.is_empty() {
+        add_skills(&mut pod, &spec.skills);
     }
     if spec.docker().is_some() {
         annotations.insert(DOCKER.to_owned(), "true".to_owned());
@@ -146,6 +152,70 @@ fn mount_token(pod: &mut PodSpec, id: &str) {
             value_from: None,
         });
     }
+}
+
+/// Tells the pod which skills to get. It does so itself, so berth needs no
+/// access to them.
+fn add_skills(pod: &mut PodSpec, skills: &Skills) {
+    let mut volumes = Vec::new();
+    let mut mounts = Vec::new();
+    let mut repos = Vec::new();
+    for (index, source) in skills.repos.iter().enumerate() {
+        let token = source.token_secret.as_ref().map(|secret| {
+            let name = format!("skills-{index}");
+            let path = format!("{SKILL_TOKENS}/{index}");
+            volumes.push(Volume {
+                name: name.clone(),
+                secret: Some(SecretVolumeSource {
+                    secret_name: Some(secret.name.clone()),
+                    items: Some(vec![KeyToPath {
+                        key: secret.key.clone(),
+                        path: TOKEN_KEY.to_owned(),
+                        ..KeyToPath::default()
+                    }]),
+                    default_mode: Some(0o440),
+                    // Without it only these skills are missing.
+                    optional: Some(true),
+                    ..SecretVolumeSource::default()
+                }),
+                ..Volume::default()
+            });
+            mounts.push(VolumeMount {
+                read_only: Some(true),
+                ..mount(&name, &path)
+            });
+            format!("{path}/{TOKEN_KEY}")
+        });
+        repos.push(json!({
+            "url": source.url(),
+            "ref": source.git_ref,
+            "path": source.path,
+            "skills": source.skills,
+            "tokenFile": token,
+        }));
+    }
+    let names: Vec<_> = skills.text.keys().collect();
+    let all = json!({ "plugins": skills.plugins, "repos": repos, "text": names });
+    let mut vars = vec![literal("BERTH_SKILLS", &all.to_string())];
+    // Each in a variable of its own, because there is a limit to one.
+    for (index, text) in skills.text.values().enumerate() {
+        vars.push(literal(&format!("BERTH_SKILL_TEXT_{index}"), text));
+    }
+
+    pod.volumes.get_or_insert_default().extend(volumes);
+    for container in &mut pod.containers {
+        let all = container.volume_mounts.get_or_insert_default();
+        all.extend(mounts.clone());
+        container
+            .env
+            .get_or_insert_default()
+            .extend(vars.iter().cloned());
+    }
+}
+
+/// Kubernetes would fill in "$(HOME)", and make "$$" one "$".
+fn literal(name: &str, value: &str) -> EnvVar {
+    var(name, &value.replace('$', "$$"))
 }
 
 fn use_docker(pod: &mut PodSpec, id: &str) {
@@ -597,6 +667,68 @@ session:
             env(&set, "BERTH_GITHUB_TOKEN_FILE"),
             Some(format!("{}/token", mount.mount_path))
         );
+    }
+
+    fn with_skills(skills: &str) -> StatefulSet {
+        let repo: Repo = "octo/harbor".parse().unwrap();
+        let config = Config::parse(&format!("{CONFIG}  skills: {skills}\n")).unwrap();
+        let spec = config.session_for(&repo);
+        stateful_set("octo-harbor-1234abcd", &repo, None, None, &spec)
+    }
+
+    #[test]
+    fn no_skills_leave_no_trace_of_them() {
+        assert_eq!(
+            with_skills("{ plugins: [], repos: [], text: {} }"),
+            build(None)
+        );
+    }
+
+    #[test]
+    fn the_pod_learns_which_skills_to_get() {
+        let set = with_skills(
+            "
+    plugins: [{ marketplace: anthropics/skills, install: [document-skills] }]
+    repos:
+      - { repo: octo/open }
+      - { repo: octo/own, ref: v1, path: a, skills: [b], tokenSecret: { name: own, key: pat } }
+    text: { cost: '$(HOME) costs $$5', greet: Say hello }",
+        );
+        let skills: serde_json::Value =
+            serde_json::from_str(&env(&set, "BERTH_SKILLS").unwrap()).unwrap();
+        let token = "/run/berth/skills/1/token";
+        assert_eq!(
+            skills,
+            json!({
+                "plugins": [{ "marketplace": "anthropics/skills", "install": ["document-skills"] }],
+                "repos": [
+                    { "url": "https://github.com/octo/open.git", "ref": null, "path": null,
+                      "skills": [], "tokenFile": null },
+                    { "url": "https://github.com/octo/own.git", "ref": "v1", "path": "a",
+                      "skills": ["b"], "tokenFile": token },
+                ],
+                "text": ["cost", "greet"],
+            })
+        );
+        // Kubernetes makes this the original again.
+        assert_eq!(
+            env(&set, "BERTH_SKILL_TEXT_0").as_deref(),
+            Some("$$(HOME) costs $$$$5")
+        );
+        assert_eq!(
+            env(&set, "BERTH_SKILL_TEXT_1").as_deref(),
+            Some("Say hello")
+        );
+
+        let volumes = pod(&set).volumes.unwrap();
+        let secrets: Vec<_> = volumes.iter().filter_map(|v| v.secret.as_ref()).collect();
+        assert_eq!(secrets.len(), 1);
+        assert_eq!(secrets[0].secret_name.as_deref(), Some("own"));
+        assert_eq!(secrets[0].items.as_ref().unwrap()[0].key, "pat");
+        assert_eq!(secrets[0].optional, Some(true));
+        let mounts = container(&set).volume_mounts.unwrap();
+        let mount = mounts.iter().find(|m| m.name == "skills-1").unwrap();
+        assert_eq!(format!("{}/token", mount.mount_path), token);
     }
 
     #[test]

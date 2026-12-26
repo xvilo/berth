@@ -99,6 +99,133 @@ adopt_account() {
         else .oauthAccount = $account end'
 }
 
+skills_dir="$HOME/.claude/skills"
+skills_store="$HOME/.berth/skills"
+
+# Skills are extra: a session works without them, so what goes wrong is only
+# logged. Each is a link in Claude Code's own directory. That tells them apart
+# from what somebody else put there, which is left alone.
+add_skills() {
+    local link name var count=0 source sources
+    mkdir -p "$skills_dir" "$skills_store/repos" || return
+    for link in "$skills_dir"/*; do
+        [[ ! -L $link || $(readlink "$link") != "$skills_store"/* ]] || rm "$link"
+    done
+
+    rm -rf "${skills_store:?}/text"
+    while IFS= read -r name; do
+        var=BERTH_SKILL_TEXT_$count
+        count=$((count + 1))
+        mkdir -p "$skills_store/text/$name"
+        printf '%s\n' "${!var:-}" >"$skills_store/text/$name/SKILL.md"
+        link_skill "$skills_store/text/$name" "$name"
+    done < <(jq -r '.text[]' <<<"$BERTH_SKILLS")
+
+    mapfile -t sources < <(jq -c '.repos[]' <<<"$BERTH_SKILLS")
+    for source in "${sources[@]}"; do add_skill_repo "$source"; done
+    mapfile -t sources < <(jq -c '.plugins[]' <<<"$BERTH_SKILLS")
+    for source in "${sources[@]}"; do add_plugins "$source"; done
+}
+
+link_skill() {
+    if [ -e "$skills_dir/$2" ] || [ -L "$skills_dir/$2" ]; then
+        say "there already is a skill $2, leaving out the one in ${1#"$skills_store/"}"
+        return
+    fi
+    ln -s "$1" "$skills_dir/$2" && say "added the skill $2"
+}
+
+add_skill_repo() {
+    local url ref path token at dir name wanted found=()
+    url=$(jq -r .url <<<"$1")
+    ref=$(jq -r '.ref // "HEAD"' <<<"$1")
+    path=$(jq -r '.path // ""' <<<"$1")
+    token=$(jq -r '.tokenFile // ""' <<<"$1")
+    mapfile -t wanted < <(jq -r '.skills[]' <<<"$1")
+    name=$(basename "$url" .git)
+    at="$skills_store/repos/$name-$(sha256sum <<<"$url $ref" | head -c 12)"
+
+    if fetch_skills "$url" "$ref" "$token" "$at.new"; then
+        rm -rf "${at:?}"
+        mv "$at.new" "$at"
+    elif [ -d "$at" ]; then
+        say "could not get the skills in $url, using those of last time"
+    else
+        say "could not get the skills in $url"
+        return
+    fi
+
+    while IFS= read -r dir; do
+        name=$(basename "$dir")
+        # A repository that is one skill by itself.
+        [ "$dir" != "$at" ] || name=$(basename "$url" .git)
+        found+=("$name")
+        if [ ${#wanted[@]} -eq 0 ] || is_in "$name" "${wanted[@]}"; then link_skill "$dir" "$name"; fi
+    done < <(find_skills "$at${path:+/${path%/}}")
+    [ ${#found[@]} -gt 0 ] || say "there are no skills in $url${path:+, in $path}"
+    for name in "${wanted[@]}"; do
+        is_in "$name" "${found[@]}" || say "there is no skill $name in $url"
+    done
+}
+
+is_in() {
+    local one=$1 other
+    shift
+    for other in "$@"; do [ "$one" != "$other" ] || return 0; done
+    return 1
+}
+
+fetch_skills() {
+    local url=$1 ref=$2 token=$3 at=$4 login=()
+    rm -rf "${at:?}"
+    if [ -n "$token" ]; then
+        if [ ! -s "$token" ]; then
+            say "the Secret with the token for $url isn't there"
+            return 1
+        fi
+        # The empty one drops the login of the session's own repository.
+        login=(-c credential.helper= -c "credential.helper=!berth-session credential")
+        local -x BERTH_GITHUB_TOKEN_FILE=$token
+    fi
+    git init -q "$at" &&
+        GIT_TERMINAL_PROMPT=0 timeout 120 git "${login[@]}" -C "$at" fetch -q --depth 1 "$url" "$ref" &&
+        git -C "$at" -c advice.detachedHead=false checkout -q FETCH_HEAD
+}
+
+# Directories with a SKILL.md, in the first of the usual places that has any.
+find_skills() {
+    local base found
+    if [ -f "$1/SKILL.md" ]; then
+        echo "$1"
+        return
+    fi
+    for base in "$1/skills" "$1/.claude/skills" "$1"; do
+        [ -d "$base" ] || continue
+        found=$(find "$base" -name .git -prune -o -type d -exec test -f '{}/SKILL.md' \; -print -prune | sort)
+        if [ -n "$found" ]; then
+            echo "$found"
+            return
+        fi
+    done
+}
+
+add_plugins() {
+    local marketplace plugin plugins said
+    marketplace=$(jq -r .marketplace <<<"$1")
+    mapfile -t plugins < <(jq -r '.install[]' <<<"$1")
+    for plugin in "${plugins[@]}"; do
+        # The name of the marketplace is in most instructions, but doesn't go
+        # together with where to find it.
+        plugin=${plugin%%@*}
+        if said=$(CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1 timeout 300 \
+            claude plugin install "$plugin" --marketplace "$marketplace" </dev/null 2>&1); then
+            say "added the plugin $plugin"
+        else
+            say "could not add the plugin $plugin from $marketplace: $(grep -m 1 ✘ <<<"$said" || tail -n 1 <<<"$said")"
+        fi
+    done
+}
+
 wait_for_login() {
     claude auth status >/dev/null 2>&1 && return
     set_state waiting_for_login
@@ -169,6 +296,12 @@ run() {
     clone
     install_claude
     answer_prompts
+    if [ -n "${BERTH_SKILLS:-}" ]; then
+        # In the background, or a stop would have to wait for it.
+        { add_skills || say "could not add all skills"; } &
+        wait $!
+        unset BERTH_SKILLS "${!BERTH_SKILL_TEXT_@}"
+    fi
 
     while true; do
         wait_for_login

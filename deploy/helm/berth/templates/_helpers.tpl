@@ -94,6 +94,11 @@ session:
   envFromSecrets: {{ toJson .envFromSecrets }}
   nodeSelector: {{ toJson .nodeSelector }}
   resources: {{ toJson .resources }}
+  {{- with .skills }}
+  {{- if or .plugins .repos .text }}
+  skills: {{ toJson . }}
+  {{- end }}
+  {{- end }}
   {{- if include "berth.usesDocker" $ }}
   {{- with .docker }}
   docker:

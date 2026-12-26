@@ -212,6 +212,57 @@ If you upgrade berth from 0.2.0 with `helm upgrade --reuse-values`, use
 - **Images of your own** for sessions need a `berth-session` base image from the
   same version as berth, or later.
 
+## Skills
+
+A session uses the [skills](https://code.claude.com/docs/en/skills) in its
+repository. berth can give sessions more, in three ways. Use any of them, or mix
+them:
+
+```yaml
+session:
+  skills:
+    plugins: # as with "claude plugin install"
+      - marketplace: anthropics/skills
+        install: [document-skills]
+    repos: # git repositories with skills
+      - repo: my-org/skills
+        ref: v1 # a branch, tag or commit
+        skills: [review, deploy] # leave out for all of them
+        tokenSecret: { name: my-org-skills, key: token }
+    text:
+      changelog: |
+        ---
+        description: Writes the changelog. Use before a release.
+        ---
+        List what changed since the last tag, one line each.
+```
+
+- **Plugins** come from any marketplace that `claude plugin marketplace add`
+  takes. They can also bring commands, hooks and MCP servers.
+- **Repositories** are `owner/name` on GitHub, or an `https://` address. berth
+  takes every directory with a `SKILL.md` in `skills/`, else in
+  `.claude/skills/`, else anywhere; `path` makes it look in one directory only. A
+  repository that isn't a plugin marketplace belongs here too, such as those for
+  `npx skills add`.
+- **A private repository** needs a token that can read it:
+
+  ```sh
+  kubectl -n berth create secret generic my-org-skills --from-literal=token=github_pat_...
+  ```
+
+  Without `tokenSecret`, a session uses its own GitHub token. That works if a
+  fixed token covers the repository, but not with a GitHub App.
+- **Text** is the whole `SKILL.md` of a skill, up to 100 KiB.
+
+Every start of a pod gets the repositories again, so a restart brings what is new
+in them. Plugins stay as they were installed. Sessions that already run keep the
+settings they started with; stop them and start them again for others.
+
+What fails is in the session's log, and never keeps it from starting. If a
+repository can't be reached, the session uses the skills of last time. A skill
+goes before one of the same name in the session's repository, as with all
+personal skills.
+
 ## Rules per repository
 
 ```yaml
@@ -223,9 +274,11 @@ rules:
     permissionMode: auto
     docker: true
     resources: { limits: { memory: 16Gi } }
+    skills: { repos: [{ repo: my-org/skills }] }
 ```
 
-All rules that match apply, in order. An image of your own should be built
+All rules that match apply, in order. Skills and environment variables add to
+what is there; the rest replaces it. An image of your own should be built
 `FROM ghcr.io/xvilo/berth-session`. That image has [mise](https://mise.jdx.dev)
 for languages and tools, which it installs into the session's volume.
 [`values.yaml`](deploy/helm/berth/values.yaml) has everything else.
@@ -285,6 +338,10 @@ chart's NetworkPolicy keeps session pods from it, and
   makes. And berth's pod holds the App's private key, which gives access to
   every repository the App is installed on. Sessions don't get that key, and
   berth puts no token in its answers or its log.
+- A [skill](#skills) tells Claude what to do with everything a session can reach,
+  and a plugin can run code. Only add those you trust, and set a `ref` to a commit
+  to get no changes unseen. Code in a session can read the token of a
+  `tokenSecret`, so use one that can only read that repository.
 - A [Docker](#docker) engine is root in a user namespace of its own, which is
   nobody on the node, and refuses to start without one. It isn't privileged, but
   code in it reaches more of the kernel than a session does. It sees the

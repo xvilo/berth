@@ -33,8 +33,9 @@ phone ─ claude.ai ─ your Claude Code
 1. Log git in to GitHub (`gh auth setup-git`, or a credential helper that reads the token file), set git name and email, clone if there is no checkout yet
 2. Install Claude Code into the home volume if it's missing or doesn't run, such as after a move to a node with another architecture; it updates itself there
 3. Merge `hasCompletedOnboarding`, `remoteDialogSeen` and `projects[<dir>].hasTrustDialogAccepted` into `~/.claude.json`, so nothing prompts
-4. Wait until the shared login is valid
-5. Loop `claude remote-control --name <repo> --spawn worktree --permission-mode <mode>`; the pod is ready once it reports connected
+4. Get the skills from `BERTH_SKILLS`, if there are any
+5. Wait until the shared login is valid
+6. Loop `claude remote-control --name <repo> --spawn worktree --permission-mode <mode>`; the pod is ready once it reports connected
 
 **Config** (Helm values → config file): allowed repos (globs, empty = none), max sessions (5), image, volume size, resources, permission mode (`default`). Per-repo rules can override image, env, `envFrom` secrets, resources and GitHub token secret. The last one matters because a fine-grained token covers one owner, so `acme-labs` needs its own.
 
@@ -67,6 +68,22 @@ phone ─ claude.ai ─ your Claude Code
   it is how berth knows which ones to renew.
 - **Rights:** `create` and `update` on Secrets. `patch` would make renewal
   simpler, but its answer holds the whole Secret, so it can read any of them.
+
+## Skills
+
+`session.skills` and `skills` in rules reach the pod as `BERTH_SKILLS`, in JSON, and
+a variable for each text. `berth-session` gets them itself. So berth needs no
+rights on ConfigMaps and no way out to other git hosts.
+
+- **Plugins:** `claude plugin install <name> --marketplace <source>`. It needs no
+  login, and does nothing when the plugin is there.
+- **Repositories** are fetched into `~/.berth/skills`, without history. Each
+  skill is a link to there in `~/.claude/skills`. A start only removes links that
+  point there, so skills that somebody made in the session stay.
+- **Tokens** are mounted files, and only used for their own repository. The
+  Secret is optional for the pod: Kubernetes would otherwise not start it.
+- **A failure is only logged.** Skills are extra, and GitHub being down
+  shouldn't keep a session from starting.
 
 ## Docker
 

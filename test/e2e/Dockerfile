@@ -1,6 +1,6 @@
 # A session image without the real Claude Code and GitHub, for run.sh.
 FROM debian:bookworm-slim
-RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends curl git jq socat tini >/dev/null
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl git jq socat tini >/dev/null
 RUN useradd --uid 1000 --home-dir /home/agent agent \
     && git init -q -b main /tmp/seed \
     && git -C /tmp/seed -c user.name=t -c user.email=t@example.test commit -q --allow-empty -m one \

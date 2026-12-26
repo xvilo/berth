@@ -96,4 +96,17 @@ check_json "sessions and their engines have the same limited way out" "$docker" 
 check_json "Docker takes no more rights in the cluster" "$docker$off" \
     'map(select(.kind == "Role").rules) | length == 2 and .[0] == .[1]'
 
+skills=$(render_json -f ci/skills-values.yaml) || exit
+says "no skills unless asked, which an older berth wouldn't know" "$off" null .session.skills
+says "plugins reach berth's config" "$skills" document-skills '.session.skills.plugins[0].install[0]'
+says "so do repositories, with their token" "$skills" my-org-skills '.session.skills.repos[1].tokenSecret.name'
+check "text arrives as it was written" test "$(jq -sr "$config" <<<"$skills" | yq '.session.skills.text.changelog')" = \
+    "$(yq .session.skills.text.changelog ci/skills-values.yaml)"
+says "a rule can add some" "$skills" my-org/app-skills '.rules[0].skills.repos[0].repo'
+one=$(render_json -f ci/test-values.yaml -f - <<<'session: { skills: { text: { a: b } } }') || exit
+says "one kind is enough" "$one" b .session.skills.text.a
+check "values from before skills still work" render -f ci/test-values.yaml --set session.skills=null
+check_json "skills take no more rights in the cluster" "$skills$off" \
+    'map(select(.kind == "Role").rules) | length == 2 and .[0] == .[1]'
+
 exit $failed

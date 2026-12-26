@@ -54,6 +54,28 @@ session:
     limits:
       memory: 8Gi
 
+  # Skills for all sessions, besides those in the repository itself. Use any of
+  # the three, or none. A rule can add more for some repositories.
+  skills:
+    # What "claude plugin install" installs, from public marketplaces.
+    plugins: []
+    # - marketplace: anthropics/skills
+    #   install: [document-skills]
+    # Git repositories with a SKILL.md for each skill.
+    repos: []
+    # - repo: my-org/skills # on GitHub, or an https:// address
+    #   ref: v1 # a branch, tag or commit
+    #   path: team # only look in this directory
+    #   skills: [review, deploy] # only these
+    #   tokenSecret: { name: my-org-skills, key: token } # when it is private
+    # What is in SKILL.md, by the name of the skill.
+    text: {}
+    # changelog: |
+    #   ---
+    #   description: Writes the changelog. Use before a release.
+    #   ---
+    #   List what changed since the last tag, one line each.
+
   # A Docker engine for each session, in a pod of its own next to it. Has to be
   # turned on here, or for some repositories with "docker: true" in a rule. The
   # README says what the cluster needs.
@@ -84,6 +106,7 @@ rules: []
 #   env: { APP_ENV: dev }
 #   envFromSecrets: [my-org-env]
 #   resources: { limits: { memory: 16Gi } }
+#   skills: { repos: [{ repo: my-org/skills }] } # besides those of all sessions
 
 # The volume with the Claude login, shared by all sessions. It needs
 # ReadWriteMany unless all sessions run on one node.

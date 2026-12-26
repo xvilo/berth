@@ -38,12 +38,18 @@ docker run --rm --entrypoint bash "$image" -ec "
     [[ :\$PATH: == *:\$MISE_DATA_DIR/shims:* ]]" || fail "mise's tools aren't kept per architecture"
 
 step "a new volume gets Claude Code"
+skills='{"text": [], "plugins": [{"marketplace": "anthropics/skills", "install": ["document-skills"]}], "repos": [
+    {"url": "https://github.com/anthropics/skills.git", "ref": null, "path": null, "skills": ["pdf"], "tokenFile": null}]}'
 docker run -d --name $name -v $name:/home/agent --tmpfs /login:mode=0777 \
     -e BERTH_REPO=octocat/Hello-World -e BERTH_PERMISSION_MODE=default -e GH_TOKEN=unused \
-    -e CLAUDE_SECURESTORAGE_CONFIG_DIR=/login "$image" >/dev/null
+    -e CLAUDE_SECURESTORAGE_CONFIG_DIR=/login -e BERTH_SKILLS="$skills" "$image" >/dev/null
 started 1
 version=$(inside 'claude --version' | cut -d' ' -f1)
 echo "$version"
+
+step "and its skills"
+inside 'claude plugin list' | grep -q document-skills@ || fail "no plugin"
+inside '[ -s ~/.claude/skills/pdf/SKILL.md ]' || fail "no skill"
 
 step "a restart keeps it"
 docker restart -t 5 $name >/dev/null
