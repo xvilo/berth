@@ -170,7 +170,8 @@ impl Berth {
     #[tool(
         description = "State of one session: starting, waiting_for_login (the user has to sign in \
                        to Claude in the pod), connected, failed or stopping, with its link, work \
-                       that isn't on GitHub yet, and the last log lines.",
+                       that isn't on GitHub yet, the last log lines, and its Docker engine if it has \
+                       one.",
         annotations(read_only_hint = true)
     )]
     async fn session_status(

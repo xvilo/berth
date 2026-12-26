@@ -76,6 +76,10 @@ impl Fake {
         self.0.lock().unwrap().sets.get(name).cloned()
     }
 
+    pub fn drop_set(&self, name: &str) {
+        self.0.lock().unwrap().sets.remove(name);
+    }
+
     pub fn count(&self) -> usize {
         self.0.lock().unwrap().sets.len()
     }
@@ -87,6 +91,23 @@ impl Fake {
             "app.kubernetes.io/name": "berth-session",
             "app.kubernetes.io/instance": session,
         });
+        let pod = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": { "name": name, "labels": labels },
+            "status": status,
+        });
+        self.0.lock().unwrap().pods.insert(name, pod);
+    }
+
+    pub fn place(&self, pod: &str, node: &str) {
+        let mut objects = self.0.lock().unwrap();
+        objects.pods.get_mut(pod).unwrap()["spec"] = json!({ "containers": [], "nodeName": node });
+    }
+
+    /// The pod of a session's Docker engine.
+    pub fn put_engine_pod(&self, engine: &str, status: &Value) {
+        let labels = &self.set(engine).unwrap()["metadata"]["labels"];
+        let name = format!("{engine}-0");
         let pod = json!({
             "apiVersion": "v1", "kind": "Pod",
             "metadata": { "name": name, "labels": labels },
@@ -278,8 +299,10 @@ async fn delete_set(State(fake): State<Fake>, Path(name): Path<String>, body: St
     let mut objects = fake.0.lock().unwrap();
     objects.deletes.push(serde_json::from_str(&body).unwrap());
     let set = objects.sets.remove(&name);
-    objects
-        .secrets
-        .retain(|_, secret| secret["metadata"]["ownerReferences"][0]["name"] != name.as_str());
+    let stays = |_: &String, object: &mut Value| {
+        object["metadata"]["ownerReferences"][0]["name"] != name.as_str()
+    };
+    objects.secrets.retain(stays);
+    objects.sets.retain(stays);
     found(set.as_ref())
 }

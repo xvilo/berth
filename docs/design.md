@@ -68,10 +68,54 @@ phone ─ claude.ai ─ your Claude Code
 - **Rights:** `create` and `update` on Secrets. `patch` would make renewal
   simpler, but its answer holds the whole Secret, so it can read any of them.
 
+## Docker
+
+With `docker` on, a session gets a second StatefulSet with a Docker engine, owned
+by the session's own, so it goes when the session goes.
+
+```
+session pod ── /home/agent: one volume, on one node ── engine pod
+  docker ─────── .berth/docker/docker.sock ─────────── dockerd
+  localhost:5432 ── .berth/docker/port-5432.sock ───── published port
+```
+
+- **Not containers in the session's pod.** Kubernetes can only add ephemeral
+  ones, which can't be removed, limited or given part of a volume.
+- **Not a pod per container.** Build, compose and Testcontainers want Docker's
+  whole API, and built images would need a registry the nodes can pull from.
+- **Not a sidecar.** The engine needs `hostUsers: false` to not be root on the
+  node. That goes for a whole pod, and such a pod can't mount NFS, which is what
+  the shared login is on many clusters. Apart, it doesn't see the login at all.
+- **Sockets on the volume, no network.** Only the two pods can reach them, so
+  there is no port to protect and the NetworkPolicy has no exception.
+  `berth-ports` runs in both pods and follows `docker events`. The session opens
+  a port only once its socket is there, because a connection that is taken and
+  dropped looks like a service that is up.
+- **Same node.** The engine must be where the session is. A new session pod only
+  prefers the engine's node, since at first there is none. If it ends up
+  elsewhere, the engine would hold the volume and keep it from starting, so
+  berth, which looks once a minute, removes the engine and starts it again.
+- **No cgroups.** containerd gives a container its own writable ones only with a
+  setting on the node, and runc 1.3 then hands them over only with the systemd
+  driver. Privileged pods get those of the node, which the user namespace
+  rightly protects. So Docker runs in rootless mode, which does without.
+- **RootlessKit isn't there.** In that mode Docker asks it once whether it
+  publishes ports, and doesn't start without an answer. `berth-engine` answers
+  no. This isn't documented, so the image fixes Docker's version.
+- **Name:** `docker--` and the hash of the session's id. An id may already be as
+  long as the name of a StatefulSet can be.
+- **Rights:** none that berth didn't have.
+
+Checked on 2026-12-26 with Kubernetes 1.35.6, containerd 2.1.6 and Docker 29.10.2
+on arm64, with the volume on Longhorn: run, build, compose, published ports, files
+both ways and a new engine pod.
+
+## Security
 ## Security
 
 - The main agent holds only the berth token, with no Kubernetes rights. It chooses repo and branch, never pod specs
 - berth gets a Role in its own namespace: StatefulSets, pods, logs, exec (for the unpushed-work check). No right to read Secrets, though it can start pods that mount them. With a GitHub App it can also create and overwrite them, and holds the App's key
+- Docker engine pods: root in their own user namespace only, no service account token, the same NetworkPolicy
 - Session pods: non-root, no service account token, and a NetworkPolicy allowing DNS and internet but no LAN or cluster addresses, with a configurable exception list
 - **Accepted risk:** code in any session can read the shared Claude login and that session's GitHub token. Trust is pre-accepted, so a repo's own Claude hooks run unasked. The allowlist is the guard
 

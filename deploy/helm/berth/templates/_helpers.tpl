@@ -79,6 +79,14 @@ session:
   envFromSecrets: {{ toJson .envFromSecrets }}
   nodeSelector: {{ toJson .nodeSelector }}
   resources: {{ toJson .resources }}
+  {{- with .docker }}
+  docker:
+    enabled: {{ .enabled }}
+    image: {{ printf "%s:%s" .image.repository (default $.Chart.AppVersion .image.tag) | quote }}
+    imagePullPolicy: {{ .image.pullPolicy }}
+    storageSize: {{ .storageSize }}
+    resources: {{ toJson .resources }}
+  {{- end }}
   {{- end }}
 rules: {{ toJson .Values.rules }}
 {{- end }}

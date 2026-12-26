@@ -1,0 +1,11 @@
+auth:
+  existingSecret: berth-auth
+allowedRepos: [my-user/*]
+session:
+  github:
+    existingSecret: github
+  docker:
+    enabled: true
+rules:
+  - repos: [my-user/plain]
+    docker: false

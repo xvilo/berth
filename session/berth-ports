@@ -1,0 +1,99 @@
+#!/bin/bash
+# Makes the ports that containers publish in the engine's pod answer on
+# localhost in the session's pod, through sockets on the volume both have.
+#
+# berth-ports engine    from a socket for each port to the port
+# berth-ports session   from the port on localhost to that socket
+set -uo pipefail
+
+side=${1:-}
+dir=${BERTH_DOCKER_DIR:-/home/agent/.berth/docker}
+retry=${BERTH_RETRY_SECONDS:-2}
+declare -A forwards=()
+missing=0
+
+case "$side" in
+    engine | session) ;;
+    *)
+        echo "usage: berth-ports engine|session" >&2
+        exit 2
+        ;;
+esac
+
+published() {
+    local ids
+    ids=$(docker ps -q --no-trunc 2>/dev/null) || return
+    [ -n "$ids" ] || return 0
+    # It fails for a container that is gone by now, but still prints the rest.
+    # shellcheck disable=SC2086
+    { docker inspect $ids 2>/dev/null || true; } | jq -r '
+        [.[].NetworkSettings.Ports // {} | to_entries[]
+            | select(.key | endswith("/tcp")) | .value[]?.HostPort]
+        | unique[] | select(. != "")'
+}
+
+forward() {
+    local port=$1 socket="$dir/port-$1.sock"
+    if [ "$side" = engine ]; then
+        socat "UNIX-LISTEN:$socket,fork,unlink-early,mode=666" "TCP:127.0.0.1:$port" 3<&- &
+    else
+        # Until the socket is there a connection would be taken and dropped,
+        # which looks like a service that is up.
+        if [ ! -S "$socket" ]; then
+            missing=1
+            return
+        fi
+        socat "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:$socket" 3<&- &
+    fi
+    forwards[$port]=$!
+}
+
+drop() {
+    kill "${forwards[$1]}" 2>/dev/null
+    wait "${forwards[$1]}" 2>/dev/null
+    [ "$side" = session ] || rm -f "$dir/port-$1.sock"
+    unset "forwards[$1]"
+}
+
+sync() {
+    local wanted port
+    missing=0
+    # Without an answer from Docker there are no containers either.
+    wanted=" $(published | tr '\n' ' ') "
+    for port in "${!forwards[@]}"; do
+        if [[ $wanted != *" $port "* ]] || ! kill -0 "${forwards[$port]}" 2>/dev/null; then drop "$port"; fi
+    done
+    for port in $wanted; do
+        [ -n "${forwards[$port]:-}" ] || forward "$port"
+    done
+}
+
+events=
+finish() {
+    local port
+    for port in "${!forwards[@]}"; do drop "$port"; done
+    [ -z "$events" ] || kill "$events" 2>/dev/null
+    exit 0
+}
+trap finish TERM INT
+
+while true; do
+    # What happens between the list and the first event isn't missed this way.
+    exec 3< <(exec docker events --since "$(date +%s)" --filter type=container \
+        --filter event=start --filter event=die --filter event=destroy --format . 2>/dev/null)
+    events=$!
+    sync
+    while true; do
+        if [ $missing -eq 1 ]; then read -r -t 0.2 -u 3 _; else read -r -u 3 _; fi
+        # Above 128 is a timeout, anything else the end of the events.
+        code=$?
+        [ $code -eq 0 ] || [ $code -gt 128 ] || break
+        sync
+    done
+    exec 3<&-
+    wait "$events" 2>/dev/null
+    events=
+    sync
+    sleep "$retry" &
+    wait $!
+done

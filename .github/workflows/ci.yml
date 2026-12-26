@@ -32,7 +32,8 @@ jobs:
     runs-on: ${{ matrix.target.runner }}
     steps:
       - uses: actions/checkout@v7
-      - run: shellcheck -S warning session/berth-session session/gh session/test.sh session/test-image.sh test/e2e/run.sh test/e2e/claude test/e2e/gh deploy/helm/test.sh
+      - run: shellcheck -S warning session/berth-session session/berth-ports session/berth-engine session/gh session/test.sh session/test-image.sh test/e2e/run.sh test/e2e/claude test/e2e/gh deploy/helm/test.sh
+      - run: command -v socat || { sudo apt-get update -qq && sudo apt-get install -y -qq socat; }
       - run: session/test.sh
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6

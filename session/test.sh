@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs berth-session against a local git repository, with stand-ins for
-# claude and gh. Needs bash, git, jq.
+# claude, gh and docker. Needs bash, git, jq, socat.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(mktemp -d)
@@ -282,5 +282,96 @@ check "ends with an error when the installer leaves nothing that runs" fails
 setup broken
 mkdir -p "$dir/home/src/harbor"
 check "status fails when git can't tell what is unsaved" not session status
+
+# Containers are lines "port protocol" in $FAKE/containers, and $FAKE/events is
+# where Docker says that something changed.
+fakes_docker() {
+    mkfifo "$dir/events"
+    : >"$dir/containers"
+    cat >"$dir/bin/docker" <<'S'
+#!/bin/bash
+[ ! -e "$FAKE/down" ] || exit 1
+case "$1" in
+    ps) [ ! -s "$FAKE/containers" ] || echo id ;;
+    inspect)
+        jq -Rn '[inputs | split(" ") | {NetworkSettings: {Ports: {"80/\(.[1])": [
+            {HostIp: "0.0.0.0", HostPort: .[0]}, {HostIp: "::", HostPort: .[0]}], "81/tcp": null}}}]' <"$FAKE/containers"
+        ;;
+    events) echo events >>"$FAKE/calls"; exec cat <>"$FAKE/events" ;;
+esac
+S
+    chmod +x "$dir/bin/docker"
+}
+containers() {
+    printf '%s' "$1" >"$dir/containers"
+    echo . >"$dir/events"
+}
+docker_dir() { run BERTH_DOCKER_DIR="$dir/d" "$@"; }
+# Not the range that outgoing connections use.
+port=$((20000 + $$ % 5000))
+listens() { bash -c "</dev/tcp/127.0.0.1/$1"; }
+says() { [ "$(socat -t2 - "$1" </dev/null)" = "$2" ]; }
+ended() { ! kill -0 "$1"; }
+
+setup engine
+fakes_docker
+mkdir "$dir/d"
+socat "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork" SYSTEM:"echo hello" &
+service=$!
+launch="exec" docker_dir "$here/berth-ports" engine >"$dir/log" 2>&1 &
+ports=$!
+check "the engine listens for events" eventually grep -q events "$dir/calls"
+containers "$port tcp
+$((port + 1)) udp
+"
+check "a published port gets a socket" eventually says "UNIX-CONNECT:$dir/d/port-$port.sock" hello
+check "one of UDP doesn't" test ! -e "$dir/d/port-$((port + 1)).sock"
+containers ""
+check "the socket goes with the container" eventually test ! -e "$dir/d/port-$port.sock"
+containers "$port tcp"
+check "and comes back with the next one" eventually says "UNIX-CONNECT:$dir/d/port-$port.sock" hello
+kill $ports
+check "the engine's ports stop when asked to" eventually ended $ports
+check "and leave no socket" test ! -e "$dir/d/port-$port.sock"
+kill $service
+
+setup ports
+fakes_docker
+mkdir "$dir/d"
+port=$((port + 2))
+socket="$dir/d/port-$port.sock"
+echo "$port tcp" >"$dir/containers"
+login
+launch="exec" docker_dir "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+check "a session with Docker connects" eventually state_is connected
+check "a port isn't there before its socket" not listens $port
+socat "UNIX-LISTEN:$socket,fork" SYSTEM:"echo hello" &
+service=$!
+check "a port answers on localhost" eventually says "TCP:127.0.0.1:$port" hello
+touch "$dir/down"
+pkill -P "$(pgrep -P $session -f berth-ports)" cat
+check "no port answers when Docker is gone" eventually not listens $port
+rm "$dir/down"
+check "it answers again when Docker is back" eventually says "TCP:127.0.0.1:$port" hello
+containers ""
+check "nor when the container is gone" eventually not listens $port
+containers "$port tcp"
+eventually listens $port
+kill $session
+check "a session with Docker stops when asked to" eventually ended $session
+check "and lets Remote Control sign off" grep -q "signed off" "$dir/calls"
+check "and its ports stop too" eventually not listens $port
+kill $service
+
+setup guard
+engine_with() { echo "$1" >"$dir/map"; run BERTH_UID_MAP="$dir/map" BERTH_DOCKER_DIR="$dir/d" "$here/berth-engine" run; }
+check "the engine refuses to be root on the node" not engine_with "0 0 4294967295"
+check "and says why" grep -q "root on the node" <(engine_with "0 0 4294967295" 2>&1)
+check "and does so before it touches anything" test ! -e "$dir/d"
+check "it refuses when it can't tell" grep -q "root on the node" <(run BERTH_UID_MAP="$dir/none" "$here/berth-engine" run 2>&1)
+answer=$(printf 'GET /v1/info HTTP/1.1\r\nHost: x\r\n\r\n' | run "$here/berth-engine" rootlesskit)
+check "Docker is told there is no RootlessKit to publish ports" \
+    jq -e '.networkDriver.driver == "none" and .portDriver == null' <<<"${answer##*$'\n'}"
 
 exit $failed

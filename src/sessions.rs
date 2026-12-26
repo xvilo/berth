@@ -15,12 +15,14 @@ use tokio::sync::Mutex;
 use crate::config::Config;
 use crate::github::{self, Access, App, Token};
 use crate::manifests::{
-    ACCESS, BRANCH, CONTAINER, MANAGED_BY, REPO, SELECTOR, stateful_set, token_secret,
+    ACCESS, BRANCH, CONTAINER, REPO, SELECTOR, home_claim_name, stateful_set, token_secret,
 };
 use crate::metrics::Metrics;
 use crate::session::{Branch, InvalidName, Repo, session_id};
 
+mod engines;
 mod observe;
+pub use engines::{Docker, DockerState};
 pub(crate) use observe::Seen;
 
 const LOG_LINES: i64 = 20;
@@ -75,6 +77,9 @@ pub struct Status {
     /// Work that `stop_session` would refuse to throw away.
     pub unsaved_work: Vec<String>,
     pub log: Vec<String>,
+    /// The session's Docker engine. Absent when it was started without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docker: Option<Docker>,
 }
 
 /// What `berth-session status` prints inside the pod.
@@ -186,7 +191,7 @@ impl Sessions {
         }
         let claims: Api<PersistentVolumeClaim> =
             Api::namespaced(self.client.clone(), &self.namespace);
-        if claims.get_opt(&format!("home-{id}-0")).await?.is_some() {
+        if claims.get_opt(&home_claim_name(&id)).await?.is_some() {
             return Err(Error::StillStopping(id));
         }
         let max = self.config.max_sessions;
@@ -211,6 +216,9 @@ impl Sessions {
             }
         };
         self.metrics.started(&id);
+        if let Some(docker) = spec.docker() {
+            self.start_engine(&set, docker).await;
+        }
         tracing::info!(%id, %repo, "session started");
         Ok(describe(&set, None))
     }
@@ -371,6 +379,7 @@ impl Sessions {
             }
         }
         Ok(Status {
+            docker: self.engine(&set).await?,
             session,
             unsaved_work,
             log,
@@ -418,7 +427,7 @@ impl Sessions {
         self.sets()
             .get_opt(id)
             .await?
-            .filter(|set| set.labels().get(MANAGED_BY).is_some_and(|by| by == "berth"))
+            .filter(is_ours)
             .ok_or_else(|| Error::NotFound(id.to_owned()))
     }
 
@@ -446,6 +455,14 @@ async fn revoke(app: &App, id: &str, token: &Token) {
 
 fn ours() -> ListParams {
     ListParams::default().labels(SELECTOR)
+}
+
+/// Whether it is a session: engines are berth's too.
+fn is_ours(set: &StatefulSet) -> bool {
+    SELECTOR.split(',').all(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or_default();
+        set.labels().get(key).is_some_and(|label| label == value)
+    })
 }
 
 fn pod_name(id: &str) -> String {
@@ -550,6 +567,8 @@ impl Inside for Exec {
     }
 }
 
+#[cfg(test)]
+mod engine_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

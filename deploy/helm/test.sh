@@ -74,4 +74,19 @@ check_json "sessions keep the same way out" "$on$off" \
 check_json "no more rights in the cluster" "$on$off" \
     'map(select(.kind == "Role").rules) | length == 2 and .[0] == .[1]'
 
+docker=$(render_json -f ci/docker-values.yaml) || exit
+config='map(select(.kind == "ConfigMap"))[0].data["config.yaml"]'
+says() { check "$1" grep -qx "$3" <(jq -sr "$config" <<<"$2" | yq "$4"); }
+says "no Docker unless asked" "$off" false .session.docker.enabled
+says "Docker can be turned on" "$docker" true .session.docker.enabled
+says "a rule can turn it off" "$docker" false '.rules[0].docker'
+says "the engine is of the same version as berth" "$docker" \
+    "ghcr.io/xvilo/berth-docker:$(yq .appVersion Chart.yaml)" .session.docker.image
+says "a memory limit for the engine" "$docker" 4Gi .session.docker.resources.limits.memory
+check_json "sessions and their engines have the same limited way out" "$docker" \
+    'map(select(.kind == "NetworkPolicy" and .metadata.name == "berth-sessions"))[0].spec
+        | .ingress == [] and .podSelector.matchExpressions[0].values == ["berth-session", "berth-docker"]'
+check_json "Docker takes no more rights in the cluster" "$docker$off" \
+    'map(select(.kind == "Role").rules) | length == 2 and .[0] == .[1]'
+
 exit $failed

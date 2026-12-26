@@ -29,7 +29,7 @@ berth is not made or endorsed by Anthropic.
 |---|---|
 | `start_session(repo, branch?, access?)` | Starts a session, or returns the one there already is for that repository and branch. With a [GitHub App](#a-github-app-instead-of-a-token), `access` can be `read` |
 | `list_sessions()` | |
-| `session_status(id)` | State, link, work that isn't on GitHub yet, last log lines |
+| `session_status(id)` | State, link, work that isn't on GitHub yet, last log lines, and how its [Docker](#docker) engine is doing |
 | `stop_session(id, discard_work?)` | Deletes pod and checkout. Refuses while there is work that isn't on GitHub, unless `discard_work` is set |
 
 A session keeps its volume until it is stopped, so a restart or a moved pod
@@ -157,6 +157,38 @@ start on the other architecture:
 To avoid that, keep sessions on one architecture with
 `session.nodeSelector: { kubernetes.io/arch: amd64 }`.
 
+## Docker
+
+```yaml
+rules:
+  - repos: [my-user/app]
+    docker: true          # or session.docker.enabled for all of them
+```
+
+Such a session gets a real Docker engine of its own, in a second pod on the
+same node. `docker run`, `docker build`, compose and Testcontainers work as on
+your own machine: `-v $PWD:/app` is the checkout, and a published port answers
+on localhost. A session that was already running gets it after a stop and a new
+start.
+
+It needs Kubernetes 1.33, containerd 2.0, runc 1.2 and Linux 6.3 or later, and a
+`session.volume.storageClass` that isn't NFS. Nothing has to be set up on the
+nodes. `session_status` says so when the engine can't start. A namespace that
+enforces the `baseline` or `restricted` Pod Security Standard refuses it.
+
+- **Files:** only what is under `/home/agent` is shared. `-v /tmp/x:/x` gives an
+  empty directory.
+- **Ports:** TCP only, and not those of containers with `--network host`.
+- **Limits:** `session.docker.resources` holds for the engine and all its
+  containers together. Those on one container, such as `docker run -m 1g`, are
+  accepted but do nothing.
+- **What doesn't last:** images, containers and Docker's own volumes go when the
+  engine's pod restarts and when the session stops. `stop_session` doesn't warn
+  about them.
+- **Images of your own** for sessions need a `berth-session` base image from the
+  same version as berth, or later.
+
+## Rules per repository
 ## Rules per repository
 
 ```yaml
@@ -166,6 +198,7 @@ rules:
     image: ghcr.io/my-org/session:1
     envFromSecrets: [my-org-env]
     permissionMode: auto
+    docker: true
     resources: { limits: { memory: 16Gi } }
 ```
 
@@ -229,6 +262,11 @@ chart's NetworkPolicy keeps session pods from it, and
   makes. And berth's pod holds the App's private key, which gives access to
   every repository the App is installed on. Sessions don't get that key, and
   berth puts no token in its answers or its log.
+- A [Docker](#docker) engine is root in a user namespace of its own, which is
+  nobody on the node, and refuses to start without one. It isn't privileged, but
+  code in it reaches more of the kernel than a session does. It sees the
+  session's home volume, not your Claude login or a token from a GitHub App.
+  Containers are kept from the cluster and private networks like sessions are.
 - When berth restarts it no longer knows the tokens it made before. Every
   session gets a new one, and the old ones end by themselves within the hour.
 
@@ -248,5 +286,5 @@ cargo test            # berth, against an in-memory Kubernetes API
 session/test.sh       # the session script, against a local git repository
 deploy/helm/test.sh   # what the chart renders
 docker build -t berth-session session && session/test-image.sh berth-session   # its image, with the real Claude Code
-docker build -t berth:e2e . && test/e2e/run.sh   # all of it, in a kind cluster
+docker build -t berth:e2e . && test/e2e/run.sh   # all of it, in a kind cluster, with Docker in Docker
 ```

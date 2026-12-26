@@ -9,6 +9,7 @@ run_dir=${BERTH_RUN_DIR:-/tmp/berth}
 retry=${BERTH_RETRY_SECONDS:-10}
 name=${BERTH_REPO##*/}
 checkout="$HOME/src/$name"
+ports=
 
 say() { echo "berth: $*"; }
 
@@ -146,6 +147,7 @@ serve() {
 # Remote Control needs about a second to tell claude.ai that it goes offline.
 # Without that, the app keeps showing the session as connected.
 stop() {
+    [ -z "$ports" ] || kill "$ports" 2>/dev/null || true
     if [ -f "$run_dir/pid" ]; then
         kill "$(cat "$run_dir/pid")" 2>/dev/null || true
         wait
@@ -158,6 +160,10 @@ run() {
     rm -f "$run_dir/pid"
     trap stop TERM INT
     set_state starting
+    if [ -n "${BERTH_DOCKER_DIR:-}" ]; then
+        berth-ports session &
+        ports=$!
+    fi
 
     set_up_git
     clone

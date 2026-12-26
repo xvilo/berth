@@ -1,0 +1,142 @@
+use serde_json::{Value, json};
+
+use super::*;
+use crate::fake::Fake;
+use crate::session::engine_name;
+
+const REFUSAL: &str = "berth: this pod has no user namespace of its own";
+
+fn sessions(fake: &Fake) -> Sessions {
+    let config = Config::parse(
+        "
+allowedRepos: ['octo/*']
+maxSessions: 2
+session:
+  image: session:1
+  loginClaim: berth-login
+  githubTokenSecret: { name: github, key: token }
+  volumeSize: 20Gi
+  docker: { image: engine:1, storageSize: 20Gi }
+rules: [{ repos: [octo/harbor, octo/ship], docker: true }]
+",
+    )
+    .unwrap();
+    Sessions::new(config, fake.client(), "berth", Arc::new(fake.clone())).unwrap()
+}
+
+async fn start(sessions: &Sessions, repo: &str) -> String {
+    let repo = repo.parse().unwrap();
+    let session = sessions.start(&repo, None, Access::Write).await;
+    session.unwrap().id
+}
+
+fn ready() -> Value {
+    json!({ "phase": "Running", "conditions": [{ "type": "Ready", "status": "True" }] })
+}
+
+#[tokio::test]
+async fn only_a_session_with_docker_gets_an_engine() {
+    let fake = Fake::default();
+    let sessions = sessions(&fake);
+    let without = start(&sessions, "octo/plain").await;
+    assert_eq!(fake.count(), 1);
+    assert_eq!(sessions.status(&without).await.unwrap().docker, None);
+    sessions.check_engines().await.unwrap();
+    assert_eq!(fake.count(), 1);
+
+    let with = start(&sessions, "octo/harbor").await;
+    let engine = fake.set(&engine_name(&with)).unwrap();
+    let owner = &engine["metadata"]["ownerReferences"][0];
+    assert_eq!(owner["uid"], format!("uid-of-{with}"));
+}
+
+#[tokio::test]
+async fn an_engine_is_not_a_session() {
+    let fake = Fake::default();
+    let sessions = sessions(&fake);
+    let id = start(&sessions, "octo/harbor").await;
+    // Two sessions are allowed, so the first engine didn't count as one.
+    start(&sessions, "octo/ship").await;
+    assert_eq!(fake.count(), 4);
+    assert_eq!(sessions.list().await.unwrap().len(), 2);
+    let engine = engine_name(&id);
+    let stopped = sessions.stop(&engine, true).await;
+    assert!(matches!(stopped, Err(Error::NotFound(_))), "{stopped:?}");
+    assert!(matches!(
+        sessions.status(&engine).await,
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn an_engine_goes_with_its_session() {
+    let fake = Fake::default();
+    let sessions = sessions(&fake);
+    let id = start(&sessions, "octo/harbor").await;
+    sessions.stop(&id, true).await.unwrap();
+    sessions.check_engines().await.unwrap();
+    assert_eq!(fake.count(), 0);
+}
+
+#[tokio::test]
+async fn a_missing_engine_is_started_once() {
+    let fake = Fake::default();
+    let sessions = sessions(&fake);
+    let id = start(&sessions, "octo/harbor").await;
+    let engine = engine_name(&id);
+    fake.drop_set(&engine);
+    sessions.check_engines().await.unwrap();
+    assert!(fake.set(&engine).is_some());
+    sessions.check_engines().await.unwrap();
+    assert_eq!(fake.count(), 2);
+    assert_eq!(fake.deletes(), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn an_engine_that_holds_the_volume_on_another_node_makes_way() {
+    let fake = Fake::default();
+    let sessions = sessions(&fake);
+    let id = start(&sessions, "octo/harbor").await;
+    let engine = engine_name(&id);
+    fake.put_pod(&id, &json!({}));
+    fake.put_engine_pod(&engine, &ready());
+    fake.place(&pod_name(&engine), "a");
+    // A pod that has no node yet may still come to this one.
+    sessions.check_engines().await.unwrap();
+    fake.place(&pod_name(&id), "a");
+    sessions.check_engines().await.unwrap();
+    assert_eq!(fake.deletes(), Vec::<Value>::new());
+
+    fake.place(&pod_name(&id), "b");
+    sessions.check_engines().await.unwrap();
+    assert!(fake.set(&engine).is_none());
+    assert!(fake.set(&id).is_some());
+    sessions.check_engines().await.unwrap();
+    assert!(fake.set(&engine).is_some());
+}
+
+#[tokio::test]
+async fn status_tells_how_docker_is_doing() {
+    let fake = Fake::default();
+    let sessions = sessions(&fake);
+    let id = start(&sessions, "octo/harbor").await;
+    let engine = engine_name(&id);
+    let docker = async || sessions.status(&id).await.unwrap().docker.unwrap();
+    assert_eq!(docker().await.state, DockerState::Starting);
+    fake.put_engine_pod(&engine, &ready());
+    assert_eq!(docker().await.state, DockerState::Ready);
+    fake.put_engine_pod(
+        &engine,
+        &json!({
+            "phase": "Running",
+            "containerStatuses": [{
+                "name": "docker", "ready": false, "restartCount": 3, "image": "", "imageID": "",
+                "state": { "waiting": { "reason": "CrashLoopBackOff", "message": "back-off" } },
+                "lastState": { "terminated": { "exitCode": 1, "message": format!("{REFUSAL}\n") } },
+            }],
+        }),
+    );
+    let failed = docker().await;
+    assert_eq!(failed.state, DockerState::Failed);
+    assert_eq!(failed.message.as_deref(), Some(REFUSAL));
+}

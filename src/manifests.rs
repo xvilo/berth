@@ -5,26 +5,32 @@ use k8s_openapi::api::apps::v1::{
     StatefulSet, StatefulSetPersistentVolumeClaimRetentionPolicy, StatefulSetSpec,
 };
 use k8s_openapi::api::core::v1::{
-    Container, EnvFromSource, EnvVar, EnvVarSource, ExecAction, PersistentVolumeClaim,
-    PersistentVolumeClaimSpec, PersistentVolumeClaimVolumeSource, PodSecurityContext, PodSpec,
+    Affinity, AppArmorProfile, Capabilities, Container, EmptyDirVolumeSource, EnvFromSource,
+    EnvVar, EnvVarSource, ExecAction, PersistentVolumeClaim, PersistentVolumeClaimSpec,
+    PersistentVolumeClaimVolumeSource, PodAffinity, PodAffinityTerm, PodSecurityContext, PodSpec,
     PodTemplateSpec, Probe, SeccompProfile, Secret, SecretEnvSource, SecretKeySelector,
-    SecretVolumeSource, Volume, VolumeMount, VolumeResourceRequirements,
+    SecretVolumeSource, SecurityContext, Volume, VolumeMount, VolumeResourceRequirements,
+    WeightedPodAffinityTerm,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
 use kube::{Resource, ResourceExt};
 
-use crate::config::SessionSpec;
+use crate::config::{Docker, SessionSpec};
 use crate::github::Access;
-use crate::session::{Branch, Repo};
+use crate::session::{Branch, Repo, engine_name};
 
 pub const MANAGED_BY: &str = "app.kubernetes.io/managed-by";
+pub const NAME: &str = "app.kubernetes.io/name";
 pub const SELECTOR: &str =
     "app.kubernetes.io/managed-by=berth,app.kubernetes.io/name=berth-session";
 pub const REPO: &str = "berth/repo";
 pub const BRANCH: &str = "berth/branch";
 /// Only on sessions whose token berth makes, and keeps fresh.
 pub const ACCESS: &str = "berth/access";
+/// Only on sessions that have a Docker engine next to them.
+pub const DOCKER: &str = "berth/docker";
+pub const ENGINES: &str = "app.kubernetes.io/managed-by=berth,app.kubernetes.io/name=berth-docker";
 pub const CONTAINER: &str = "session";
 
 const HOME: &str = "/home/agent";
@@ -32,6 +38,9 @@ const LOGIN: &str = "/login";
 const GITHUB: &str = "/run/berth/github";
 const TOKEN_KEY: &str = "token";
 const USER: i64 = 1000;
+/// Where the two pods of a session with Docker find each other's sockets. In
+/// the home volume, so there is no network between them.
+const DOCKER_DIR: &str = "/home/agent/.berth/docker";
 
 #[must_use]
 pub fn stateful_set(
@@ -41,11 +50,7 @@ pub fn stateful_set(
     access: Option<Access>,
     spec: &SessionSpec,
 ) -> StatefulSet {
-    let labels = labels([
-        (MANAGED_BY, "berth"),
-        ("app.kubernetes.io/name", "berth-session"),
-        ("app.kubernetes.io/instance", id),
-    ]);
+    let labels = session_labels("berth-session", id);
     let mut annotations = BTreeMap::from([(REPO.to_owned(), repo.to_string())]);
     if let Some(branch) = branch {
         annotations.insert(BRANCH.to_owned(), branch.to_string());
@@ -54,6 +59,10 @@ pub fn stateful_set(
     if let Some(access) = access {
         annotations.insert(ACCESS.to_owned(), access.as_str().to_owned());
         mount_token(&mut pod, id);
+    }
+    if spec.docker().is_some() {
+        annotations.insert(DOCKER.to_owned(), "true".to_owned());
+        use_docker(&mut pod, id);
     }
 
     StatefulSet {
@@ -139,6 +148,188 @@ fn mount_token(pod: &mut PodSpec, id: &str) {
     }
 }
 
+fn use_docker(pod: &mut PodSpec, id: &str) {
+    // The engine holds the volume on its node, so a new pod had better go
+    // there. Only "better": at the start there is no engine yet.
+    pod.affinity = Some(Affinity {
+        pod_affinity: Some(PodAffinity {
+            preferred_during_scheduling_ignored_during_execution: Some(vec![
+                WeightedPodAffinityTerm {
+                    weight: 100,
+                    pod_affinity_term: same_node_as("berth-docker", id),
+                },
+            ]),
+            ..PodAffinity::default()
+        }),
+        ..Affinity::default()
+    });
+    for container in &mut pod.containers {
+        container.env.get_or_insert_default().extend([
+            var("BERTH_DOCKER_DIR", DOCKER_DIR),
+            var("DOCKER_HOST", &format!("unix://{DOCKER_DIR}/docker.sock")),
+            // Testcontainers mounts the socket in a container of its own, and
+            // that one sees the paths of the engine's pod.
+            var(
+                "TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE",
+                "/var/run/docker.sock",
+            ),
+        ]);
+    }
+}
+
+fn same_node_as(name: &str, id: &str) -> PodAffinityTerm {
+    PodAffinityTerm {
+        topology_key: "kubernetes.io/hostname".to_owned(),
+        label_selector: Some(LabelSelector {
+            match_labels: Some(session_labels(name, id)),
+            ..LabelSelector::default()
+        }),
+        ..PodAffinityTerm::default()
+    }
+}
+
+/// The Docker engine of a session: a pod on the same node with the same home
+/// volume, removed together with the session.
+#[must_use]
+pub fn engine_set(set: &StatefulSet, docker: &Docker) -> StatefulSet {
+    let id = set.name_any();
+    let labels = session_labels("berth-docker", &id);
+    StatefulSet {
+        metadata: ObjectMeta {
+            name: Some(engine_name(&id)),
+            labels: Some(labels.clone()),
+            owner_references: set.owner_ref(&()).map(|owner| vec![owner]),
+            ..ObjectMeta::default()
+        },
+        spec: StatefulSetSpec {
+            replicas: Some(1),
+            selector: LabelSelector {
+                match_labels: Some(labels.clone()),
+                ..LabelSelector::default()
+            },
+            template: PodTemplateSpec {
+                metadata: Some(ObjectMeta {
+                    labels: Some(labels),
+                    ..ObjectMeta::default()
+                }),
+                spec: Some(engine_pod(&id, docker)),
+            },
+            ..StatefulSetSpec::default()
+        },
+        ..StatefulSet::default()
+    }
+}
+
+fn engine_pod(id: &str, docker: &Docker) -> PodSpec {
+    PodSpec {
+        automount_service_account_token: Some(false),
+        enable_service_links: Some(false),
+        // Root in this pod is nobody on the node. berth-engine doesn't start
+        // Docker when a node ignores this.
+        host_users: Some(false),
+        affinity: Some(Affinity {
+            pod_affinity: Some(PodAffinity {
+                required_during_scheduling_ignored_during_execution: Some(vec![same_node_as(
+                    "berth-session",
+                    id,
+                )]),
+                ..PodAffinity::default()
+            }),
+            ..Affinity::default()
+        }),
+        containers: vec![Container {
+            name: "docker".to_owned(),
+            image: Some(docker.image.clone()),
+            image_pull_policy: docker.image_pull_policy.clone(),
+            env: Some(vec![var("BERTH_DOCKER_DIR", DOCKER_DIR)]),
+            // Everything Docker needs within the user namespace. Not
+            // privileged: that adds the devices and cgroups of the node.
+            security_context: Some(SecurityContext {
+                run_as_user: Some(0),
+                capabilities: Some(Capabilities {
+                    add: Some(vec!["ALL".to_owned()]),
+                    drop: None,
+                }),
+                proc_mount: Some("Unmasked".to_owned()),
+                seccomp_profile: Some(SeccompProfile {
+                    type_: "Unconfined".to_owned(),
+                    ..SeccompProfile::default()
+                }),
+                app_armor_profile: Some(AppArmorProfile {
+                    type_: "Unconfined".to_owned(),
+                    ..AppArmorProfile::default()
+                }),
+                ..SecurityContext::default()
+            }),
+            readiness_probe: Some(Probe {
+                exec: Some(ExecAction {
+                    command: Some(vec!["berth-engine".to_owned(), "ready".to_owned()]),
+                }),
+                period_seconds: Some(5),
+                timeout_seconds: Some(5),
+                ..Probe::default()
+            }),
+            // So that berth can say why it doesn't start.
+            termination_message_policy: Some("FallbackToLogsOnError".to_owned()),
+            resources: Some(docker.resources.clone()),
+            volume_mounts: Some(vec![
+                mount("home", HOME),
+                mount("docker", "/var/lib/docker"),
+            ]),
+            ..Container::default()
+        }],
+        volumes: Some(vec![
+            Volume {
+                name: "home".to_owned(),
+                persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
+                    claim_name: home_claim_name(id),
+                    read_only: None,
+                }),
+                ..Volume::default()
+            },
+            Volume {
+                name: "docker".to_owned(),
+                empty_dir: Some(EmptyDirVolumeSource {
+                    size_limit: Some(Quantity(docker.storage_size.clone())),
+                    ..EmptyDirVolumeSource::default()
+                }),
+                ..Volume::default()
+            },
+        ]),
+        ..PodSpec::default()
+    }
+}
+
+/// The claim Kubernetes makes from the session's template.
+#[must_use]
+pub fn home_claim_name(id: &str) -> String {
+    format!("home-{id}-0")
+}
+
+fn session_labels(name: &str, id: &str) -> BTreeMap<String, String> {
+    labels([
+        (MANAGED_BY, "berth"),
+        (NAME, name),
+        ("app.kubernetes.io/instance", id),
+    ])
+}
+
+fn var(name: &str, value: &str) -> EnvVar {
+    EnvVar {
+        name: name.to_owned(),
+        value: Some(value.to_owned()),
+        value_from: None,
+    }
+}
+
+fn mount(name: &str, path: &str) -> VolumeMount {
+    VolumeMount {
+        name: name.to_owned(),
+        mount_path: path.to_owned(),
+        ..VolumeMount::default()
+    }
+}
+
 fn labels<const N: usize>(pairs: [(&str, &str); N]) -> BTreeMap<String, String> {
     pairs
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
@@ -176,11 +367,6 @@ fn pod(repo: &Repo, branch: Option<&Branch>, spec: &SessionSpec) -> PodSpec {
 }
 
 fn container(repo: &Repo, branch: Option<&Branch>, spec: &SessionSpec) -> Container {
-    let mount = |name: &str, path: &str| VolumeMount {
-        name: name.to_owned(),
-        mount_path: path.to_owned(),
-        ..VolumeMount::default()
-    };
     Container {
         name: CONTAINER.to_owned(),
         image: Some(spec.image.clone()),
@@ -213,11 +399,6 @@ fn container(repo: &Repo, branch: Option<&Branch>, spec: &SessionSpec) -> Contai
 }
 
 fn env(repo: &Repo, branch: Option<&Branch>, spec: &SessionSpec) -> Vec<EnvVar> {
-    let var = |name: &str, value: &str| EnvVar {
-        name: name.to_owned(),
-        value: Some(value.to_owned()),
-        value_from: None,
-    };
     let mut vars: Vec<_> = spec
         .env
         .iter()
@@ -456,6 +637,115 @@ session:
             ("octo-harbor-1234abcd", "uid-1")
         );
         assert_eq!(secret.data.unwrap()["token"].0, b"ghs_x");
+    }
+
+    fn build_with_docker(enabled: bool) -> (StatefulSet, StatefulSet) {
+        let repo: Repo = "octo/harbor".parse().unwrap();
+        let docker = format!(
+            "  docker: {{ enabled: {enabled}, image: engine:1, storageSize: 10Gi, \
+             resources: {{ limits: {{ memory: 4Gi }} }} }}\n"
+        );
+        let spec = Config::parse(&format!("{CONFIG}{docker}"))
+            .unwrap()
+            .session_for(&repo);
+        let mut set = stateful_set("octo-harbor-1234abcd", &repo, None, None, &spec);
+        set.metadata.uid = Some("uid-1".to_owned());
+        let engine = engine_set(&set, spec.docker.as_ref().unwrap());
+        (set, engine)
+    }
+
+    fn affinity(set: &StatefulSet) -> PodAffinity {
+        pod(set).affinity.unwrap().pod_affinity.unwrap()
+    }
+
+    #[test]
+    fn without_docker_a_session_is_what_it_was() {
+        let (mut set, _) = build_with_docker(false);
+        set.metadata.uid = None;
+        assert_eq!(set, build(None));
+        assert_eq!(pod(&set).affinity, None);
+    }
+
+    #[test]
+    fn both_pods_have_the_same_volume_at_the_same_path() {
+        let (set, engine) = build_with_docker(true);
+        for set in [&set, &engine] {
+            let mounts = container(set).volume_mounts.unwrap();
+            let home = mounts.iter().find(|mount| mount.name == "home").unwrap();
+            assert_eq!(home.mount_path, "/home/agent");
+            assert_eq!(env(set, "BERTH_DOCKER_DIR").as_deref(), Some(DOCKER_DIR));
+        }
+        assert_eq!(
+            env(&set, "DOCKER_HOST"),
+            Some(format!("unix://{DOCKER_DIR}/docker.sock"))
+        );
+        let volumes = pod(&engine).volumes.unwrap();
+        let claim = volumes[0].persistent_volume_claim.clone().unwrap();
+        assert_eq!(claim.claim_name, "home-octo-harbor-1234abcd-0");
+        let storage = volumes[1].empty_dir.clone().unwrap();
+        assert_eq!(storage.size_limit.unwrap().0, "10Gi");
+    }
+
+    #[test]
+    fn the_engine_runs_where_its_session_runs() {
+        let (set, engine) = build_with_docker(true);
+        let labels = |set: &StatefulSet| {
+            let labels = set.spec.template.metadata.clone().unwrap().labels;
+            labels.unwrap()
+        };
+        let selects = |term: &PodAffinityTerm| {
+            let selector = term.label_selector.clone().unwrap();
+            selector.match_labels.unwrap()
+        };
+        let required = affinity(&engine)
+            .required_during_scheduling_ignored_during_execution
+            .unwrap();
+        assert_eq!(selects(&required[0]), labels(&set));
+        let preferred = affinity(&set)
+            .preferred_during_scheduling_ignored_during_execution
+            .unwrap();
+        assert_eq!(selects(&preferred[0].pod_affinity_term), labels(&engine));
+    }
+
+    #[test]
+    fn the_engine_is_not_root_on_the_node() {
+        let (_, engine) = build_with_docker(true);
+        let pod = pod(&engine);
+        assert_eq!(pod.host_users, Some(false));
+        assert_eq!(pod.automount_service_account_token, Some(false));
+        assert_eq!(pod.host_network, None);
+        assert_eq!(pod.host_pid, None);
+        let security = pod.containers[0].security_context.clone().unwrap();
+        assert_eq!(security.privileged, None);
+    }
+
+    #[test]
+    fn the_engine_sees_no_login_and_no_token() {
+        let (_, engine) = build_with_docker(true);
+        let volumes = pod(&engine).volumes.unwrap();
+        let names: Vec<_> = volumes.iter().map(|volume| volume.name.as_str()).collect();
+        assert_eq!(names, ["home", "docker"]);
+        let container = container(&engine);
+        assert_eq!(container.env.unwrap().len(), 1);
+        assert_eq!(container.env_from, None);
+    }
+
+    #[test]
+    fn the_engine_goes_with_its_session_but_is_not_one() {
+        let (set, engine) = build_with_docker(true);
+        let owner = engine.metadata.owner_references.unwrap().remove(0);
+        assert_eq!(owner.uid, "uid-1");
+        let labels = engine.metadata.labels.unwrap();
+        let matches = |selector: &str| {
+            selector.split(',').all(|pair| {
+                let (key, value) = pair.split_once('=').unwrap();
+                labels[key] == value
+            })
+        };
+        assert!(matches(ENGINES));
+        assert!(!matches(SELECTOR));
+        assert_eq!(set.metadata.annotations.unwrap()[DOCKER], "true");
+        assert_eq!(engine.metadata.name.as_deref(), Some("docker--1234abcd"));
     }
 
     #[test]
