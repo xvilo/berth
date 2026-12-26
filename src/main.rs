@@ -1,10 +1,11 @@
 use std::io::IsTerminal;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use berth::config::Config;
-use berth::mcp;
 use berth::sessions::{Exec, Sessions};
+use berth::{mcp, metrics};
 use clap::Parser;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -16,6 +17,10 @@ struct Args {
     config: PathBuf,
     #[arg(long, env = "BERTH_LISTEN", default_value = "0.0.0.0:8080")]
     listen: String,
+    /// `/metrics` on this address, for Prometheus or an OpenTelemetry
+    /// collector. There is no token on it. Off when left out.
+    #[arg(long, env = "BERTH_METRICS_LISTEN")]
+    metrics_listen: Option<SocketAddr>,
     /// Where sessions run. Defaults to the namespace berth itself is in.
     #[arg(long, env = "BERTH_NAMESPACE")]
     namespace: Option<String>,
@@ -43,15 +48,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .namespace
         .unwrap_or_else(|| client.default_namespace().to_owned());
     let inside = Arc::new(Exec::new(client.clone(), &namespace));
-    let sessions = Sessions::new(config, client, &namespace, inside);
+    let sessions = Arc::new(Sessions::new(config, client, &namespace, inside)?);
+
+    if let Some(address) = args.metrics_listen {
+        let listener = tokio::net::TcpListener::bind(address).await?;
+        tokio::spawn(metrics::serve(listener, sessions.clone()));
+        tracing::info!(listen = %address, "metrics are up");
+    }
 
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!(listen = %args.listen, %namespace, "berth is up");
     let mut terminate = signal(SignalKind::terminate())?;
-    axum::serve(listener, mcp::routes(Arc::new(sessions), &args.token))
+    let server = axum::serve(listener, mcp::routes(sessions.clone(), &args.token))
         .with_graceful_shutdown(async move {
             terminate.recv().await;
-        })
-        .await?;
+        });
+    tokio::select! {
+        result = server => result?,
+        never = sessions.keep_tokens_fresh() => match never {},
+    }
     Ok(())
 }

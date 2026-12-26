@@ -6,6 +6,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$root"' EXIT
 failed=0
+# Without the Claude Code of whoever runs this.
+clean_path=/usr/local/bin:/usr/bin:/bin:$(dirname "$(command -v jq)"):$(dirname "$(command -v git)")
 
 check() {
     local what=$1
@@ -33,6 +35,12 @@ setup() {
     cat >"$dir/bin/gh" <<'S'
 #!/bin/bash
 echo "gh $*" >>"$FAKE/calls"
+S
+    cat >"$dir/bin/curl" <<'S'
+#!/bin/bash
+echo "curl $*" >>"$FAKE/calls"
+[ ! -e "$FAKE/offline" ] || exit 6
+cat "$FAKE/install.sh"
 S
     cat >"$dir/bin/claude" <<'S'
 #!/bin/bash
@@ -63,7 +71,7 @@ S
 
 # With launch=exec, a job is berth-session itself, so signals reach it.
 run() {
-    ${launch:-} env -i PATH="$dir/bin:$PATH" HOME="$dir/home" FAKE="$dir" GH_TOKEN=t \
+    ${launch:-} env -i PATH="$dir/home/.local/bin:$dir/bin:$here:$clean_path" HOME="$dir/home" FAKE="$dir" GH_TOKEN=t \
         CLAUDE_SECURESTORAGE_CONFIG_DIR="$dir/login" BERTH_RUN_DIR="$dir/run" \
         BERTH_CLONE_URL="$dir/origin.git" BERTH_REPO=octo/harbor BERTH_RETRY_SECONDS=0.2 \
         BERTH_PERMISSION_MODE=default BERTH_GIT_USER_NAME=Ada BERTH_GIT_USER_EMAIL=ada@example.test \
@@ -180,11 +188,96 @@ check "connects on a branch that doesn't exist yet" eventually state_is connecte
 check "makes the branch" test "$(git -C "$dir/home/src/harbor" branch --show-current)" = feat/new
 kill $! 2>/dev/null
 
+setup app
+login
+echo ghs_first >"$dir/token"
+in_app() { run GH_TOKEN= GIT_TERMINAL_PROMPT=0 BERTH_GITHUB_TOKEN_FILE="$dir/token" BERTH_GH="$dir/bin/gh" "$@"; }
+git_login() { printf 'protocol=https\nhost=%s\n\n' "$1" | in_app git credential fill; }
+git_uses() { git_login github.com | grep -qx "password=$1"; }
+cat >"$dir/bin/gh" <<'S'
+#!/bin/bash
+echo "gh $*" >>"$FAKE/calls"
+echo "token ${GH_TOKEN:-none}"
+S
+launch="exec" in_app "$here/berth-session" run >"$dir/log" 2>&1 &
+app=$!
+check "connects with a token file" eventually state_is connected
+check "git logs in with the token file" git_uses ghs_first
+check "git logs in as GitHub wants for an App" grep -qx "username=x-access-token" <(git_login github.com)
+check "git offers the token to no other host" not grep -q ghs_ <(git_login example.test)
+check "gh gets the token from the file" test "$(in_app "$here/gh" pr list)" = "token ghs_first"
+check "gh gets its arguments" grep -qx "gh pr list" "$dir/calls"
+echo ghs_second >"$dir/token"
+check "git picks up a new token" git_uses ghs_second
+check "gh picks up a new token" test "$(in_app "$here/gh" pr list)" = "token ghs_second"
+check "the token is not kept in git's config or the log" not grep -rq ghs_ "$dir/home/.gitconfig" "$dir/log"
+rm "$dir/token"
+check "gh fails without the token file" not in_app "$here/gh" pr list
+check "gh keeps a fixed token" test "$(run BERTH_GH="$dir/bin/gh" "$here/gh" pr list)" = "token t"
+kill $app 2>/dev/null
+
 setup unreachable
 rm -rf "$dir/origin.git"
 session run >"$dir/log" 2>&1
 check "a failed clone ends the pod with an error" test $? -ne 0
 check "and leaves no half checkout" test ! -e "$dir/home/src/harbor"
+
+# Like the real installer: it leaves a version that is already there alone, even
+# one that can't run here.
+installs_claude() {
+    mv "$dir/bin/claude" "$dir/claude"
+    cat >"$dir/install.sh" <<'S'
+versions="$HOME/.local/share/claude/versions"
+mkdir -p "$versions" "$HOME/.local/bin"
+[ -e "$versions/1" ] || cp "$FAKE/claude" "$versions/1"
+ln -sf "$versions/1" "$HOME/.local/bin/claude"
+S
+}
+foreign_claude() {
+    mkdir -p "$dir/home/.local/share/claude/versions" "$dir/home/.local/bin"
+    printf '\177ELF\2\1\1\0not for this machine' >"$dir/home/.local/share/claude/versions/1"
+    chmod +x "$dir/home/.local/share/claude/versions/1"
+    ln -sf "$dir/home/.local/share/claude/versions/1" "$dir/home/.local/bin/claude"
+}
+stop() {
+    kill $!
+    wait $!
+} 2>/dev/null
+fails() {
+    session run >"$dir/log-failed" 2>&1 &
+    local pid=$!
+    eventually bash -c "! kill -0 $pid" || { kill $pid; return 1; }
+    ! wait $pid
+}
+installs() { grep -c install.sh "$dir/calls"; }
+
+setup moved
+login
+installs_claude
+launch="exec" session run >"$dir/log" 2>&1 &
+check "installs Claude Code when there is none" eventually state_is connected
+stop
+launch="exec" session run >"$dir/log2" 2>&1 &
+check "starts again with the same Claude Code" eventually grep -q "claude.ai/code" "$dir/log2"
+check "installs it only once" test "$(installs)" = 1
+stop
+
+repo="$dir/home/src/harbor"
+echo changed >"$repo/local"
+mkdir -p "$dir/home/.claude/projects" && echo said >"$dir/home/.claude/projects/transcript"
+foreign_claude
+touch "$dir/offline"
+check "ends with an error when a Claude Code that can't run can't be replaced" fails
+rm "$dir/offline"
+launch="exec" session run >"$dir/log3" 2>&1 &
+check "replaces it on the next start" eventually grep -q "claude.ai/code" "$dir/log3"
+check "keeps the checkout" test "$(cat "$repo/local")" = changed
+check "keeps the transcripts" test "$(cat "$dir/home/.claude/projects/transcript")" = said
+stop
+
+foreign_claude
+echo 'exit 0' >"$dir/install.sh"
+check "ends with an error when the installer leaves nothing that runs" fails
 
 setup broken
 mkdir -p "$dir/home/src/harbor"

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Router;
 use axum::extract::{Request, State};
@@ -6,15 +7,21 @@ use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ServerCapabilities, ServerConfig,
+};
+use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use rmcp::{ServerHandler, tool, tool_handler, tool_router};
+use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
+use crate::github::Access;
 use crate::session::{Branch, Repo};
 use crate::sessions::{Error, Session, Sessions, Status};
 
@@ -69,6 +76,9 @@ struct Start {
     /// Branch to check out; made from the default branch if it doesn't exist.
     /// Leave out for the default branch.
     branch: Option<String>,
+    /// "write", or "read" for a session that can't change anything on GitHub.
+    #[serde(default)]
+    access: Access,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -97,12 +107,29 @@ struct Stopped {
     stopped: String,
 }
 
-fn refusal(err: impl Into<Error>) -> CallToolResult {
-    let err = err.into();
-    if let Error::Kube(err) = &err {
-        tracing::error!("{err}");
+impl Berth {
+    fn refusal(&self, err: &Error) -> CallToolResult {
+        match err {
+            Error::Kube(err) => {
+                tracing::error!("{err}");
+                self.0.metrics().tool_failed_on_kubernetes();
+            }
+            Error::GitHub(err) => tracing::warn!("{err}"),
+            _ => {}
+        }
+        CallToolResult::error(vec![ContentBlock::text(err.to_string())])
     }
-    CallToolResult::error(vec![ContentBlock::text(err.to_string())])
+
+    async fn start(
+        &self,
+        repo: &str,
+        branch: Option<&str>,
+        access: Access,
+    ) -> Result<Session, Error> {
+        let repo: Repo = repo.parse()?;
+        let branch: Option<Branch> = branch.map(str::parse).transpose()?;
+        self.0.start(&repo, branch.as_ref(), access).await
+    }
 }
 
 #[tool_router]
@@ -111,19 +138,22 @@ impl Berth {
         description = "Start a Claude Code session for a GitHub repository in its own pod. Returns \
                        at once; the first start takes a few minutes. The session then shows up by \
                        itself in the user's Claude app and on claude.ai/code. If there already is \
-                       one for this repository and branch, that one is returned."
+                       one for this repository and branch, that one is returned, with the access \
+                       it was started with."
     )]
     async fn start_session(
         &self,
-        Parameters(Start { repo, branch }): Parameters<Start>,
+        Parameters(Start {
+            repo,
+            branch,
+            access,
+        }): Parameters<Start>,
     ) -> Result<Json<Session>, CallToolResult> {
-        let repo: Repo = repo.parse().map_err(refusal)?;
-        let branch: Option<Branch> = branch
-            .map(|branch| branch.parse())
-            .transpose()
-            .map_err(refusal)?;
-        let started = self.0.start(&repo, branch.as_ref()).await;
-        started.map(Json).map_err(refusal)
+        let started = self.start(&repo, branch.as_deref(), access).await;
+        started.map(Json).map_err(|err| {
+            self.0.metrics().not_started(&err);
+            self.refusal(&err)
+        })
     }
 
     #[tool(
@@ -131,8 +161,10 @@ impl Berth {
         annotations(read_only_hint = true)
     )]
     async fn list_sessions(&self) -> Result<Json<SessionList>, CallToolResult> {
-        let sessions = self.0.list().await.map_err(refusal)?;
-        Ok(Json(SessionList { sessions }))
+        let sessions = self.0.list().await;
+        sessions
+            .map(|sessions| Json(SessionList { sessions }))
+            .map_err(|err| self.refusal(&err))
     }
 
     #[tool(
@@ -145,7 +177,8 @@ impl Berth {
         &self,
         Parameters(Id { id }): Parameters<Id>,
     ) -> Result<Json<Status>, CallToolResult> {
-        self.0.status(&id).await.map(Json).map_err(refusal)
+        let status = self.0.status(&id).await;
+        status.map(Json).map_err(|err| self.refusal(&err))
     }
 
     #[tool(
@@ -157,14 +190,36 @@ impl Berth {
         &self,
         Parameters(Stop { id, discard_work }): Parameters<Stop>,
     ) -> Result<Json<Stopped>, CallToolResult> {
-        self.0.stop(&id, discard_work).await.map_err(refusal)?;
-        Ok(Json(Stopped { stopped: id }))
+        let stopped = self.0.stop(&id, discard_work).await;
+        stopped
+            .map(|()| Json(Stopped { stopped: id }))
+            .map_err(|err| {
+                self.0.metrics().not_stopped(&err);
+                self.refusal(&err)
+            })
     }
 }
 
 #[tool_handler]
 #[allow(clippy::unused_async_trait_impl)] // written by the macro
 impl ServerHandler for Berth {
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let tool = request.name.clone();
+        let asked = Instant::now();
+        let call = ToolCallContext::new(self, request, context);
+        let answer = Self::tool_router().call(call).await;
+        let worked = matches!(
+            &answer,
+            Ok(CallToolResponse::Complete(result)) if result.is_error != Some(true)
+        );
+        self.0.metrics().called(&tool, worked, asked.elapsed());
+        answer
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("berth", env!("CARGO_PKG_VERSION")))
@@ -185,25 +240,42 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::fake::Fake;
+    use crate::fake::github::{CLIENT_ID, FakeGitHub, KEY_FILE};
 
-    fn app(fake: &Fake) -> Router {
-        let config = Config::parse(
-            "
+    const CONFIG: &str = "
 allowedRepos: ['octo/*']
 session:
   image: session:1
   loginClaim: berth-login
   githubTokenSecret: { name: github, key: token }
   volumeSize: 20Gi
-",
-        )
-        .unwrap();
-        let sessions = Sessions::new(config, fake.client(), "berth", Arc::new(fake.clone()));
-        routes(Arc::new(sessions), "secret")
+";
+
+    fn sessions_with(fake: &Fake, config: &str) -> Arc<Sessions> {
+        let config = Config::parse(config).unwrap();
+        let inside = Arc::new(fake.clone());
+        Arc::new(Sessions::new(config, fake.client(), "berth", inside).unwrap())
+    }
+
+    fn sessions(fake: &Fake) -> Arc<Sessions> {
+        sessions_with(fake, CONFIG)
+    }
+
+    fn app_with(fake: &Fake, config: &str) -> Router {
+        routes(sessions_with(fake, config), "secret")
     }
 
     async fn send(
         fake: &Fake,
+        token: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> (StatusCode, Value) {
+        send_to(app_with(fake, CONFIG), token, method, params).await
+    }
+
+    async fn send_to(
+        app: Router,
         token: Option<&str>,
         method: &str,
         params: Value,
@@ -218,7 +290,7 @@ session:
             request = request.header("authorization", token);
         }
         let request = request.body(Body::from(body.to_string())).unwrap();
-        let response = app(fake).oneshot(request).await.unwrap();
+        let response = app.oneshot(request).await.unwrap();
         let status = response.status();
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
@@ -243,7 +315,10 @@ session:
     #[tokio::test]
     async fn health_needs_no_token() {
         let request = Request::get("/healthz").body(Body::empty()).unwrap();
-        let response = app(&Fake::default()).oneshot(request).await.unwrap();
+        let response = app_with(&Fake::default(), CONFIG)
+            .oneshot(request)
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
     }
 
@@ -311,17 +386,103 @@ session:
     }
 
     #[tokio::test]
+    async fn access_can_be_chosen_and_is_shown() {
+        let fake = Fake::default();
+        let github = FakeGitHub::start(&["octo/harbor", "octo/pier"]).await;
+        let secret = "githubTokenSecret: { name: github, key: token }";
+        let app = format!(
+            "githubApp: {{ clientId: {CLIENT_ID}, privateKeyFile: {KEY_FILE}, apiUrl: '{}' }}",
+            github.url
+        );
+        let sessions = sessions_with(&fake, &CONFIG.replace(secret, &app));
+        let router = routes(sessions.clone(), "secret");
+        let start = |arguments| {
+            let params = json!({ "name": "start_session", "arguments": arguments });
+            send_to(router.clone(), Some("Bearer secret"), "tools/call", params)
+        };
+        let (_, read) = start(json!({ "repo": "octo/harbor", "access": "read" })).await;
+        assert_eq!(read["result"]["structuredContent"]["access"], "read");
+        let (_, write) = start(json!({ "repo": "octo/pier" })).await;
+        assert_eq!(write["result"]["structuredContent"]["access"], "write");
+        let (_, refused) = start(json!({ "repo": "octo/quay" })).await;
+        assert_eq!(refused["result"]["isError"], true);
+        assert!(!format!("{read}{write}{refused}").contains("ghs_"));
+        let page = crate::metrics::render(&sessions);
+        let failed = "berth_session_starts_total{outcome=\"github\"} 1";
+        assert!(page.lines().any(|line| line == failed), "{page}");
+    }
+
+    #[tokio::test]
     async fn mistakes_come_back_as_readable_tool_errors() {
         let fake = Fake::default();
         for (arguments, expected) in [
             (json!({ "repo": "evil/x" }), "allowedRepos"),
             (json!({ "repo": "harbor" }), "owner/name"),
             (json!({ "repo": "octo/a", "branch": "-x" }), "valid branch"),
+            (
+                json!({ "repo": "octo/a", "access": "read" }),
+                "fixed GitHub token",
+            ),
         ] {
             let answer = call(&fake, "start_session", arguments).await;
             assert_eq!(answer["isError"], true);
             let text = answer["content"][0]["text"].as_str().unwrap();
             assert!(text.contains(expected), "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn every_tool_has_statistics() {
+        let mut names: Vec<_> = Berth::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, crate::metrics::TOOLS);
+    }
+
+    #[tokio::test]
+    async fn calls_and_refusals_are_counted() {
+        let fake = Fake::default();
+        let sessions = sessions(&fake);
+        let app = routes(sessions.clone(), "secret");
+        for (tool, arguments) in [
+            ("start_session", json!({ "repo": "evil/x" })),
+            ("start_session", json!({ "repo": "no-owner" })),
+            ("start_session", json!({ "repo": "octo/a" })),
+            (
+                "start_session",
+                json!({ "repo": "octo/b", "access": "read" }),
+            ),
+            ("stop_session", json!({ "id": "missing" })),
+            ("list_sessions", json!({})),
+            ("made_up", json!({})),
+        ] {
+            let params = json!({ "name": tool, "arguments": arguments });
+            send_to(app.clone(), Some("Bearer secret"), "tools/call", params).await;
+        }
+        fake.set_broken(true);
+        let params = json!({ "name": "list_sessions", "arguments": {} });
+        send_to(app, Some("Bearer secret"), "tools/call", params).await;
+
+        let page = crate::metrics::render(&sessions);
+        for line in [
+            "berth_session_starts_total{outcome=\"not_allowed\"} 1",
+            "berth_session_starts_total{outcome=\"invalid\"} 1",
+            "berth_session_starts_total{outcome=\"access_not_limited\"} 1",
+            "berth_session_starts_total{outcome=\"started\"} 1",
+            "berth_session_stops_total{outcome=\"not_found\"} 1",
+            "berth_mcp_calls_total{tool=\"start_session\",result=\"ok\"} 1",
+            "berth_mcp_calls_total{tool=\"start_session\",result=\"error\"} 3",
+            "berth_mcp_calls_total{tool=\"list_sessions\",result=\"ok\"} 1",
+            "berth_mcp_calls_total{tool=\"list_sessions\",result=\"error\"} 1",
+            "berth_mcp_calls_total{tool=\"session_status\",result=\"ok\"} 0",
+            "berth_mcp_call_duration_seconds_count{tool=\"start_session\"} 4",
+            "berth_kubernetes_errors_total{source=\"tools\"} 1",
+        ] {
+            assert!(page.lines().any(|found| found == line), "{line} in {page}");
+        }
+        assert!(!page.contains("made_up"), "{page}");
     }
 }

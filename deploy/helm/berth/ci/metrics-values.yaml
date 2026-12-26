@@ -1,0 +1,13 @@
+auth:
+  existingSecret: berth-auth
+allowedRepos: [my-user/*]
+session:
+  github:
+    existingSecret: github
+metrics:
+  enabled: true
+  service:
+    annotations: { prometheus.io/scrape: "true" }
+networkPolicy:
+  allowMetricsFrom:
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } }

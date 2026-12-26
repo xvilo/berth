@@ -106,6 +106,8 @@ jobs:
           mapfile -t tags < <(jq -r '.tags[] | "-t", .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
           sources=()
           for digest in *; do sources+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create --dry-run "${sources[@]}" |
+            jq -e '[.manifests[].platform | "\(.os)/\(.architecture)"] | contains(["linux/amd64", "linux/arm64"])'
           docker buildx imagetools create "${tags[@]}" "${sources[@]}"
           docker buildx imagetools inspect "$IMAGE:sha-${GITHUB_SHA::7}"
 

@@ -1,0 +1,77 @@
+#!/bin/bash
+# Checks what the chart renders for both ways to log in to GitHub, and for
+# metrics on and off. Needs helm, jq and yq.
+set -uo pipefail
+cd "$(dirname "$0")/berth" || exit
+failed=0
+
+check() {
+    local what=$1
+    shift
+    if "$@" >/dev/null 2>&1; then echo "ok   $what"; else echo "FAIL $what"; failed=1; fi
+}
+not() { ! "$@"; }
+render() { helm template berth . -n berth "$@"; }
+has() { grep -qF -- "$2" <<<"$1"; }
+
+token=$(render -f ci/test-values.yaml)
+check "a token Secret reaches berth's config" has "$token" "name: github"
+check "a token Secret needs no rights on Secrets" not has "$token" "resources: [secrets]"
+check "a token Secret mounts no key" not has "$token" "berth-github-app"
+check "a token Secret configures no App" not has "$token" "githubApp"
+
+app=$(render -f ci/app-values.yaml)
+check "the App reaches berth's config" has "$app" 'clientId: "Iv23liExample"'
+check "the App leaves out the token Secret" not grep -qx " *githubTokenSecret:" <<<"$app"
+check "the key is mounted where the config says" test \
+    "$(sed -n 's/.*privateKeyFile: //p' <<<"$app")" = \
+    "$(sed -n 's/.*mountPath: \(.*github-app\)$/\1/p' <<<"$app")/private-key.pem"
+check "the key comes from its Secret" has "$app" "secretName: github-app"
+check "the App may write Secrets, not read them" grep -A1 -F "resources: [secrets]" <<<"$app"
+check "and nothing more" test "$(grep -A1 -F "resources: [secrets]" <<<"$app" | tail -1 | xargs)" = "verbs: [create, update]"
+check "GitHub's own API is the default" not has "$app" "apiUrl"
+check "the API can be another one" has \
+    "$(render -f ci/app-values.yaml --set session.github.app.apiUrl=http://fake)" 'apiUrl: "http://fake"'
+
+check "an App ID stays a whole number" has \
+    "$(render -f ci/app-values.yaml -f - <<<'session: { github: { app: { clientId: 1234567 } } }')" \
+    'clientId: "1234567"'
+
+check "both is an error" not render -f ci/app-values.yaml --set session.github.existingSecret=github
+check "neither is an error" not render --set auth.existingSecret=a
+check "an App without a key is an error" not render -f ci/app-values.yaml --set session.github.app.existingSecret=
+check "a key without an App is an error" not render -f ci/app-values.yaml --set session.github.app.clientId=
+
+render_json() { render "$@" | yq -o json -I 0; }
+check_json() { check "$1" jq -se "$3" <<<"$2"; }
+
+off=$(render_json -f ci/test-values.yaml) || exit
+on=$(render_json -f ci/metrics-values.yaml) || exit
+open=$(render_json -f ci/metrics-values.yaml --set networkPolicy.allowMetricsFrom=null) || exit
+both=$(render_json -f ci/metrics-values.yaml --set 'networkPolicy.allowFrom[0].podSelector.matchLabels.app=agent') || exit
+
+service='map(select(.kind == "Service" and .metadata.name == "berth-metrics"))[0]'
+container='map(select(.kind == "Deployment"))[0].spec.template.spec.containers[0]'
+policy='map(select(.kind == "NetworkPolicy" and .metadata.name == "berth"))'
+rule() { echo "${policy}[0].spec.ingress[] | select(.ports[0].port == $1)"; }
+
+check_json "nothing about metrics unless asked" "$off" 'tostring | contains("etrics") | not'
+check_json "berth listens on the metrics port" "$on" \
+    "${container}.env | any(.name == \"BERTH_METRICS_LISTEN\" and .value == \"0.0.0.0:9090\")"
+check_json "the metrics service points at that port" "$on" \
+    "($service.spec.ports[0].targetPort) as \$name | $container.ports | any(.name == \$name and .containerPort == 9090)"
+check_json "the metrics service gets its annotations" "$on" \
+    "${service}.metadata.annotations[\"prometheus.io/scrape\"] == \"true\""
+check_json "berth's own service doesn't offer metrics" "$on" \
+    'map(select(.kind == "Service" and .metadata.name == "berth"))[0].spec.ports | length == 1'
+check_json "metrics can be limited without limiting MCP" "$on" \
+    "($(rule 9090) | .from | length == 1) and ($(rule 8080) | has(\"from\") | not)"
+check_json "both can be limited" "$both" \
+    "($(rule 9090) | .from[0] | has(\"namespaceSelector\")) and ($(rule 8080) | .from[0] | has(\"podSelector\"))"
+check_json "no policy on berth when neither is limited" "$open" "$policy | length == 0"
+check_json "sessions keep the same way out" "$on$off" \
+    'map(select(.kind == "NetworkPolicy" and .metadata.name == "berth-sessions").spec) | length == 2 and .[0] == .[1]'
+check_json "no more rights in the cluster" "$on$off" \
+    'map(select(.kind == "Role").rules) | length == 2 and .[0] == .[1]'
+
+exit $failed

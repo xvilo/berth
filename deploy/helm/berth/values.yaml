@@ -23,10 +23,19 @@ session:
     repository: ghcr.io/xvilo/berth-session
     tag: "" # the chart's appVersion
     pullPolicy: IfNotPresent
+  # One of the two: a fixed token, or an App.
   github:
     # Secret with a GitHub token that can read and push the repositories.
     existingSecret: ""
     key: token
+    # A GitHub App, with which berth makes a token for each session that only
+    # works for its repository, and for an hour at a time.
+    app:
+      clientId: "" # or the App ID
+      # Secret with the App's private key. Only berth itself gets to see it.
+      existingSecret: ""
+      key: private-key.pem
+      apiUrl: "" # https://api.github.com
   git:
     userName: ""
     userEmail: ""
@@ -80,9 +89,22 @@ networkPolicy:
   # Who may reach berth, as NetworkPolicy peers. Empty lets anyone who has the
   # token.
   allowFrom: []
+  # The same for the metrics port, which has no token.
+  allowMetricsFrom: []
 
 service:
   port: 8080
+
+# Counts of sessions, starts, stops and MCP calls for Prometheus or an
+# OpenTelemetry collector, at http://<release>-metrics:<port>/metrics. There is
+# no token on it, so it gets a port and a service of its own. It names no
+# repositories or sessions.
+metrics:
+  enabled: false
+  port: 9090
+  service:
+    # Such as prometheus.io/scrape, for a Prometheus that finds services by it.
+    annotations: {}
 
 resources:
   requests:
