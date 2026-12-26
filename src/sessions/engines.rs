@@ -180,15 +180,28 @@ fn describe(pod: Option<&Pod>) -> Docker {
         State::Failed => DockerState::Failed,
         _ => DockerState::Starting,
     };
-    // "Back-off restarting failed container" doesn't say what went wrong.
-    let said = || {
+    let last = || {
         let statuses = pod?.status.as_ref()?.container_statuses.as_ref()?;
-        let last = statuses.first()?.last_state.as_ref()?;
-        let message = last.terminated.as_ref()?.message.as_deref()?.trim();
-        (!message.is_empty()).then(|| message.to_owned())
+        statuses.first()?.last_state.as_ref()?.terminated.as_ref()
     };
+    let last = last();
+    // Said for as long as the pod is there, also once the engine is back: its
+    // containers are not. The message of the end is only what was logged last.
+    if last.is_some_and(|last| last.reason.as_deref() == Some("OOMKilled")) {
+        let message = "the engine and all its containers were stopped, because together they \
+                       used more memory than session.docker.resources allows";
+        return Docker {
+            state,
+            message: Some(message.to_owned()),
+        };
+    }
+    // "Back-off restarting failed container" doesn't say what went wrong.
+    let said = last
+        .and_then(|last| last.message.as_deref())
+        .map(str::trim)
+        .filter(|said| !said.is_empty());
     let message = match state {
-        DockerState::Failed => said().or(message),
+        DockerState::Failed => said.map(str::to_owned).or(message),
         _ => message,
     };
     Docker { state, message }

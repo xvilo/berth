@@ -198,18 +198,35 @@ async fn status_tells_how_docker_is_doing() {
     assert_eq!(docker().await.state, DockerState::Starting);
     fake.put_engine_pod(&engine, &ready());
     assert_eq!(docker().await.state, DockerState::Ready);
-    fake.put_engine_pod(
-        &engine,
-        &json!({
-            "phase": "Running",
-            "containerStatuses": [{
-                "name": "docker", "ready": false, "restartCount": 3, "image": "", "imageID": "",
-                "state": { "waiting": { "reason": "CrashLoopBackOff", "message": "back-off" } },
-                "lastState": { "terminated": { "exitCode": 1, "message": format!("{REFUSAL}\n") } },
-            }],
-        }),
-    );
+    let mut crashing = json!({
+        "phase": "Running",
+        "containerStatuses": [{
+            "name": "docker", "ready": false, "restartCount": 3, "image": "", "imageID": "",
+            "state": { "waiting": { "reason": "CrashLoopBackOff", "message": "back-off" } },
+            "lastState": { "terminated": {
+                "exitCode": 1, "reason": "Error", "message": format!("{REFUSAL}\n"),
+            } },
+        }],
+    });
+    fake.put_engine_pod(&engine, &crashing);
     let failed = docker().await;
     assert_eq!(failed.state, DockerState::Failed);
     assert_eq!(failed.message.as_deref(), Some(REFUSAL));
+
+    crashing["containerStatuses"][0]["lastState"] = json!({ "terminated": {
+        "exitCode": 137, "reason": "OOMKilled", "message": "level=info msg=\"API listen\"",
+    } });
+    fake.put_engine_pod(&engine, &crashing);
+    let failed = docker().await;
+    assert_eq!(failed.state, DockerState::Failed);
+    let message = failed.message.unwrap();
+    assert!(message.contains("memory"), "{message}");
+
+    // The engine is soon back, but not the containers it had.
+    crashing["conditions"] = ready()["conditions"].clone();
+    crashing["containerStatuses"][0]["state"] = json!({ "running": {} });
+    fake.put_engine_pod(&engine, &crashing);
+    let back = docker().await;
+    assert_eq!(back.state, DockerState::Ready);
+    assert_eq!(back.message, Some(message));
 }
