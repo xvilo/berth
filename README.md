@@ -87,10 +87,22 @@ kubectl -n berth exec -it <session>-0 -- claude auth login
 All sessions use that login. When it expires after some weeks, do it again in
 any session's pod.
 
-### Clusters with amd64 and arm64 nodes
+### amd64 and arm64
 
-Claude Code is installed into each session's volume, for the architecture it
-first started on. Keep sessions on one with
+Both images are built for `linux/amd64` and `linux/arm64`, and a session can
+move between nodes of either kind. Its volume moves along, so on the first
+start on the other architecture:
+
+- Claude Code is downloaded again, about 350 MB. Checkout, transcripts and
+  settings stay as they are.
+- Tools from mise are kept per architecture. Run `mise install` once to get
+  them for the new one.
+- Anything else that was compiled in the volume may not run: build output and
+  `node_modules` in the checkout, and what `npm -g`, `pip --user`, `cargo` or
+  `rustup` put in the home directory. berth leaves these alone; build or
+  install them again.
+
+To avoid that, keep sessions on one architecture with
 `session.nodeSelector: { kubernetes.io/arch: amd64 }`.
 
 ## Rules per repository
@@ -176,5 +188,6 @@ a later version may change that. All of it is in
 cargo test            # berth, against an in-memory Kubernetes API
 session/test.sh       # the session script, against a local git repository
 deploy/helm/test.sh   # what the chart renders
+docker build -t berth-session session && session/test-image.sh berth-session   # its image, with the real Claude Code
 docker build -t berth:e2e . && test/e2e/run.sh   # all of it, in a kind cluster
 ```

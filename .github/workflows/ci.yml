@@ -23,11 +23,25 @@ jobs:
       - run: cargo test
 
   session:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { runner: ubuntu-24.04, arch: amd64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.target.runner }}
     steps:
       - uses: actions/checkout@v7
-      - run: shellcheck -S warning session/berth-session session/test.sh test/e2e/run.sh test/e2e/claude deploy/helm/test.sh
+      - run: shellcheck -S warning session/berth-session session/test.sh session/test-image.sh test/e2e/run.sh test/e2e/claude deploy/helm/test.sh
       - run: session/test.sh
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: session
+          load: true
+          tags: berth-session:test
+          cache-from: type=gha,scope=berth-session-${{ matrix.target.arch }}
+      - run: session/test-image.sh berth-session:test
 
   helm:
     runs-on: ubuntu-latest
@@ -51,13 +65,19 @@ jobs:
           exit 1
 
   e2e:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { runner: ubuntu-24.04, arch: amd64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.target.runner }}
     steps:
       - uses: actions/checkout@v7
       - uses: azure/setup-helm@v4
       - name: Install kind
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/kind" https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          curl -fsSL -o "$RUNNER_TEMP/kind" https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-${{ matrix.target.arch }}
           sudo install "$RUNNER_TEMP/kind" /usr/local/bin/kind
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
@@ -65,5 +85,5 @@ jobs:
           context: .
           load: true
           tags: berth:e2e
-          cache-from: type=gha,scope=berth-amd64
+          cache-from: type=gha,scope=berth-${{ matrix.target.arch }}
       - run: test/e2e/run.sh

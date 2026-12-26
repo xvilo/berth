@@ -31,7 +31,7 @@ phone ─ claude.ai ─ your Claude Code
 
 **Session start (entrypoint)**
 1. `gh auth setup-git`, set git name and email, clone if there is no checkout yet
-2. Install Claude Code into the home volume if missing; it updates itself there
+2. Install Claude Code into the home volume if it's missing or doesn't run, such as after a move to a node with another architecture; it updates itself there
 3. Merge `hasCompletedOnboarding`, `remoteDialogSeen` and `projects[<dir>].hasTrustDialogAccepted` into `~/.claude.json`, so nothing prompts
 4. Wait until the shared login is valid
 5. Loop `claude remote-control --name <repo> --spawn worktree --permission-mode <mode>`; the pod is ready once it reports connected

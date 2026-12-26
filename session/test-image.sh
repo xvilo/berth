@@ -1,0 +1,62 @@
+#!/bin/bash
+# Runs a berth-session image with the real Claude Code, then puts the binary of
+# the other architecture in its volume, as if the pod had moved. Needs docker.
+set -euo pipefail
+image=$1
+name=berth-session-test-$$
+trap 'docker rm -f $name >/dev/null 2>&1; docker volume rm $name >/dev/null 2>&1' EXIT
+
+step() { echo "--- $*"; }
+fail() {
+    echo "FAIL: $*" >&2
+    docker logs --tail 30 $name >&2 || true
+    exit 1
+}
+inside() { docker exec $name bash -c "$1"; }
+installs() { docker logs $name 2>&1 | grep -c "berth: installing Claude Code" || true; }
+started() {
+    for _ in $(seq 90); do
+        [ "$(docker logs $name 2>&1 | grep -c "no Claude login yet")" -lt "$1" ] || return 0
+        sleep 1
+    done
+    fail "didn't get to waiting for a login"
+}
+
+case "$(docker image inspect -f '{{.Architecture}}' "$image")" in
+    amd64) arch=amd64 machine=x86_64 other=arm64 ;;
+    arm64) arch=arm64 machine=aarch64 other=x64 ;;
+    *) fail "unexpected architecture" ;;
+esac
+
+step "the tools run on $arch"
+docker run --rm --entrypoint bash "$image" -ec '
+    git --version; gh --version; jq --version; rg --version; mise --version; cc --version' >/dev/null
+[ "$(docker run --rm --entrypoint uname "$image" -m)" = $machine ] || fail "not running as $machine"
+docker run --rm --entrypoint bash "$image" -ec "
+    [ \"\$MISE_DATA_DIR\" = ~/.local/share/mise-$arch ]
+    [[ :\$PATH: == *:\$MISE_DATA_DIR/shims:* ]]" || fail "mise's tools aren't kept per architecture"
+
+step "a new volume gets Claude Code"
+docker run -d --name $name -v $name:/home/agent --tmpfs /login:mode=0777 \
+    -e BERTH_REPO=octocat/Hello-World -e BERTH_PERMISSION_MODE=default -e GH_TOKEN=unused \
+    -e CLAUDE_SECURESTORAGE_CONFIG_DIR=/login "$image" >/dev/null
+started 1
+version=$(inside 'claude --version' | cut -d' ' -f1)
+echo "$version"
+
+step "a restart keeps it"
+docker restart -t 5 $name >/dev/null
+started 2
+[ "$(installs)" = 1 ] || fail "installed it again"
+
+step "a volume from the other architecture gets one that runs"
+inside "echo changed >~/src/Hello-World/local
+    curl -fsSL --retry 3 -o ~/other https://downloads.claude.ai/claude-code-releases/$version/linux-$other/claude
+    chmod +x ~/other && mv ~/other ~/.local/share/claude/versions/$version"
+if inside 'claude --version' >/dev/null 2>&1; then fail "the other architecture runs here too, so this shows nothing"; fi
+docker restart -t 5 $name >/dev/null
+started 3
+inside 'claude --version' || fail "still doesn't run"
+[ "$(installs)" = 2 ] || fail "expected one more install"
+[ "$(inside 'cat ~/src/Hello-World/local')" = changed ] || fail "lost the change"
+echo "all good"
