@@ -77,7 +77,14 @@ check_json "no more rights in the cluster" "$on$off" \
 docker=$(render_json -f ci/docker-values.yaml) || exit
 config='map(select(.kind == "ConfigMap"))[0].data["config.yaml"]'
 says() { check "$1" grep -qx "$3" <(jq -sr "$config" <<<"$2" | yq "$4"); }
-says "no Docker unless asked" "$off" false .session.docker.enabled
+says "no Docker unless asked, which an older berth wouldn't know" "$off" null .session.docker
+rule=$(render_json -f ci/test-values.yaml -f - <<<'rules: [{ repos: [my-user/app], docker: true }]') || exit
+says "a rule can turn it on" "$rule" ghcr.io/xvilo/berth-docker '.session.docker.image | split(":") | .[0]'
+says "for no other repository" "$rule" false .session.docker.enabled
+# What --reuse-values leaves after an upgrade from a chart without Docker.
+check "values from before Docker still work" render -f ci/test-values.yaml --set session.docker=null
+check "turning it on with those is an error that helps" grep -q reset-then-reuse-values \
+    <(render -f ci/test-values.yaml --set session.docker.image=null --set session.docker.enabled=true 2>&1)
 says "Docker can be turned on" "$docker" true .session.docker.enabled
 says "a rule can turn it off" "$docker" false '.rules[0].docker'
 says "the engine is of the same version as berth" "$docker" \

@@ -34,6 +34,16 @@ fn ready() -> Value {
     json!({ "phase": "Running", "conditions": [{ "type": "Ready", "status": "True" }] })
 }
 
+fn waiting(reason: &str) -> Value {
+    json!({
+        "phase": "Pending",
+        "containerStatuses": [{
+            "name": "docker", "ready": false, "restartCount": 0, "image": "", "imageID": "",
+            "state": { "waiting": { "reason": reason } },
+        }],
+    })
+}
+
 #[tokio::test]
 async fn only_a_session_with_docker_gets_an_engine() {
     let fake = Fake::default();
@@ -113,6 +123,42 @@ async fn an_engine_that_holds_the_volume_on_another_node_makes_way() {
     assert!(fake.set(&id).is_some());
     sessions.check_engines().await.unwrap();
     assert!(fake.set(&engine).is_some());
+}
+
+#[tokio::test]
+async fn status_says_where_to_look_when_the_engine_does_not_come() {
+    let fake = Fake::default();
+    let sessions = sessions(&fake);
+    let id = start(&sessions, "octo/harbor").await;
+    let engine = engine_name(&id);
+    let docker = async || sessions.status(&id).await.unwrap().docker.unwrap();
+    let points_at_kubernetes = |docker: &Docker| {
+        let message = docker.message.as_deref().unwrap_or_default();
+        docker.state == DockerState::Starting && message.contains(&format!("pod/{engine}-0"))
+    };
+
+    // Made hours ago, and never got a pod: refused by a Pod Security Standard.
+    let refused = docker().await;
+    assert!(points_at_kubernetes(&refused), "{refused:?}");
+    // A node without user namespaces.
+    let mut creating = waiting("ContainerCreating");
+    fake.put_engine_pod(&engine, &creating);
+    let stuck = docker().await;
+    assert!(points_at_kubernetes(&stuck), "{stuck:?}");
+    // One that runs only has to get ready.
+    creating["containerStatuses"][0]["state"] = json!({ "running": {} });
+    fake.put_engine_pod(&engine, &creating);
+    assert_eq!(docker().await.message, None);
+
+    let mut set = fake.set(&engine).unwrap();
+    set["metadata"]["creationTimestamp"] = "2100-01-01T00:00:00Z".into();
+    fake.put_set(&engine, set);
+    fake.put_engine_pod(&engine, &waiting("ContainerCreating"));
+    assert_eq!(docker().await.message, None);
+
+    fake.drop_set(&engine);
+    let missing = docker().await.message.unwrap();
+    assert!(missing.contains("no engine"), "{missing}");
 }
 
 #[tokio::test]

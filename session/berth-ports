@@ -9,8 +9,13 @@ set -uo pipefail
 side=${1:-}
 dir=${BERTH_DOCKER_DIR:-/home/agent/.berth/docker}
 retry=${BERTH_RETRY_SECONDS:-2}
-declare -A forwards=()
-missing=0
+declare -A forwards=() forwards6=() busy=()
+# When to look again without an event, in seconds. Empty is never.
+again=
+
+# A client may be done sending long before its answer is ready, and a pool can
+# open many connections at once. Socat's own defaults are too low for either.
+relay() { exec socat -t 3600 "$1,fork,backlog=1024" "$2" 3<&-; }
 
 case "$side" in
     engine | session) ;;
@@ -35,33 +40,51 @@ published() {
 forward() {
     local port=$1 socket="$dir/port-$1.sock"
     if [ "$side" = engine ]; then
-        socat "UNIX-LISTEN:$socket,fork,unlink-early,mode=666" "TCP:127.0.0.1:$port" 3<&- &
+        relay "UNIX-LISTEN:$socket,unlink-early,mode=666" "TCP:127.0.0.1:$port" &
+        forwards[$port]=$!
     else
         # Until the socket is there a connection would be taken and dropped,
         # which looks like a service that is up.
         if [ ! -S "$socket" ]; then
-            missing=1
+            again=0.2
             return
         fi
-        socat "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:$socket" 3<&- &
+        relay "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr" "UNIX-CONNECT:$socket" 2>/dev/null &
+        forwards[$port]=$!
+        # What localhost is to some clients. Not every pod has IPv6.
+        relay "TCP6-LISTEN:$port,bind=[::1],ipv6only=1,reuseaddr" "UNIX-CONNECT:$socket" 2>/dev/null &
+        forwards6[$port]=$!
     fi
-    forwards[$port]=$!
+    # By then it is clear whether it could listen.
+    again=${again:-$retry}
 }
 
 drop() {
-    kill "${forwards[$1]}" 2>/dev/null
-    wait "${forwards[$1]}" 2>/dev/null
+    local pids=("${forwards[$1]}")
+    [ -z "${forwards6[$1]:-}" ] || pids+=("${forwards6[$1]}")
+    kill "${pids[@]}" 2>/dev/null
+    wait "${pids[@]}" 2>/dev/null
     [ "$side" = session ] || rm -f "$dir/port-$1.sock"
-    unset "forwards[$1]"
+    unset "forwards[$1]" "forwards6[$1]"
 }
 
 sync() {
     local wanted port
-    missing=0
-    # Without an answer from Docker there are no containers either.
-    wanted=" $(published | tr '\n' ' ') "
+    again=
+    # Without an answer from Docker there are no containers either, for now.
+    wanted=$(published | tr '\n' ' ') || again=$retry
+    wanted=" $wanted "
     for port in "${!forwards[@]}"; do
-        if [[ $wanted != *" $port "* ]] || ! kill -0 "${forwards[$port]}" 2>/dev/null; then drop "$port"; fi
+        if [[ $wanted != *" $port "* ]]; then
+            drop "$port"
+            unset "busy[$port]"
+        elif kill -0 "${forwards[$port]}" 2>/dev/null; then
+            unset "busy[$port]"
+        else
+            [ -n "${busy[$port]:-}" ] || echo "berth: can't forward port $port, is something else using it? Trying again until it works."
+            busy[$port]=1
+            drop "$port"
+        fi
     done
     for port in $wanted; do
         [ -n "${forwards[$port]:-}" ] || forward "$port"
@@ -84,7 +107,7 @@ while true; do
     events=$!
     sync
     while true; do
-        if [ $missing -eq 1 ]; then read -r -t 0.2 -u 3 _; else read -r -u 3 _; fi
+        if [ -n "$again" ]; then read -r -t "$again" -u 3 _; else read -r -u 3 _; fi
         # Above 128 is a timeout, anything else the end of the events.
         code=$?
         [ $code -eq 0 ] || [ $code -gt 128 ] || break

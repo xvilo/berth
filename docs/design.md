@@ -111,11 +111,10 @@ on arm64, with the volume on Longhorn: run, build, compose, published ports, fil
 both ways and a new engine pod.
 
 ## Security
-## Security
 
 - The main agent holds only the berth token, with no Kubernetes rights. It chooses repo and branch, never pod specs
 - berth gets a Role in its own namespace: StatefulSets, pods, logs, exec (for the unpushed-work check). No right to read Secrets, though it can start pods that mount them. With a GitHub App it can also create and overwrite them, and holds the App's key
-- Docker engine pods: root in their own user namespace only, no service account token, the same NetworkPolicy
+- Docker engine pods: root in their own user namespace only, no service account token, the same NetworkPolicy. They have `NET_ADMIN` in their own network, which Docker needs, so that policy only holds with a network plugin that doesn't let a pod use another address
 - Session pods: non-root, no service account token, and a NetworkPolicy allowing DNS and internet but no LAN or cluster addresses, with a configurable exception list
 - **Accepted risk:** code in any session can read the shared Claude login and that session's GitHub token. Trust is pre-accepted, so a repo's own Claude hooks run unasked. The allowlist is the guard
 

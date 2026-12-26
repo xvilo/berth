@@ -141,7 +141,7 @@ it, `start_session` says so and starts nothing.
 
 ### amd64 and arm64
 
-Both images are built for `linux/amd64` and `linux/arm64`, and a session can
+All images are built for `linux/amd64` and `linux/arm64`, and a session can
 move between nodes of either kind. Its volume moves along, so on the first
 start on the other architecture:
 
@@ -173,8 +173,12 @@ start.
 
 It needs Kubernetes 1.33, containerd 2.0, runc 1.2 and Linux 6.3 or later, and a
 `session.volume.storageClass` that isn't NFS. Nothing has to be set up on the
-nodes. `session_status` says so when the engine can't start. A namespace that
-enforces the `baseline` or `restricted` Pod Security Standard refuses it.
+nodes. A namespace that enforces the `baseline` or `restricted` Pod Security
+Standard refuses it. When the engine doesn't start, `session_status` says why,
+or which `kubectl` command does.
+
+If you upgrade berth from 0.2.0 with `helm upgrade --reuse-values`, use
+`--reset-then-reuse-values` instead, or the new settings are missing.
 
 - **Files:** only what is under `/home/agent` is shared. `-v /tmp/x:/x` gives an
   empty directory.
@@ -182,13 +186,14 @@ enforces the `baseline` or `restricted` Pod Security Standard refuses it.
 - **Limits:** `session.docker.resources` holds for the engine and all its
   containers together. Those on one container, such as `docker run -m 1g`, are
   accepted but do nothing.
+- **Room:** the engine has to fit on the node its session is on. If it doesn't,
+  it waits until there is room.
 - **What doesn't last:** images, containers and Docker's own volumes go when the
   engine's pod restarts and when the session stops. `stop_session` doesn't warn
   about them.
 - **Images of your own** for sessions need a `berth-session` base image from the
   same version as berth, or later.
 
-## Rules per repository
 ## Rules per repository
 
 ```yaml
@@ -266,7 +271,9 @@ chart's NetworkPolicy keeps session pods from it, and
   nobody on the node, and refuses to start without one. It isn't privileged, but
   code in it reaches more of the kernel than a session does. It sees the
   session's home volume, not your Claude login or a token from a GitHub App.
-  Containers are kept from the cluster and private networks like sessions are.
+  The NetworkPolicy holds for its containers too. But they can take another IP
+  address, and a network plugin that recognizes pods only by address, such as
+  the one in k3s, then no longer stops them.
 - When berth restarts it no longer knows the tokens it made before. Every
   session gets a new one, and the old ones end by themselves within the hour.
 

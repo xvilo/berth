@@ -291,6 +291,7 @@ fakes_docker() {
     cat >"$dir/bin/docker" <<'S'
 #!/bin/bash
 [ ! -e "$FAKE/down" ] || exit 1
+if [ "$1" = ps ] && [ -e "$FAKE/hiccup" ]; then rm "$FAKE/hiccup"; exit 1; fi
 case "$1" in
     ps) [ ! -s "$FAKE/containers" ] || echo id ;;
     inspect)
@@ -316,7 +317,7 @@ ended() { ! kill -0 "$1"; }
 setup engine
 fakes_docker
 mkdir "$dir/d"
-socat "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork" SYSTEM:"echo hello" &
+socat "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork" SYSTEM:"echo hello" 2>/dev/null &
 service=$!
 launch="exec" docker_dir "$here/berth-ports" engine >"$dir/log" 2>&1 &
 ports=$!
@@ -346,9 +347,35 @@ launch="exec" docker_dir "$here/berth-session" run >"$dir/log" 2>&1 &
 session=$!
 check "a session with Docker connects" eventually state_is connected
 check "a port isn't there before its socket" not listens $port
-socat "UNIX-LISTEN:$socket,fork" SYSTEM:"echo hello" &
+socat "UNIX-LISTEN:$socket,fork" SYSTEM:"echo hello" 2>/dev/null &
 service=$!
 check "a port answers on localhost" eventually says "TCP:127.0.0.1:$port" hello
+has_ipv6() { [ -e /proc/net/if_inet6 ] && grep -q ' lo$' /proc/net/if_inet6; }
+if has_ipv6; then check "and on its IPv6 address" eventually says "TCP6:[::1]:$port" hello; fi
+touch "$dir/hiccup"
+echo . >"$dir/events"
+check "Docker not answering once doesn't close it for good" eventually test ! -e "$dir/hiccup"
+check "it is there again without another event" eventually says "TCP:127.0.0.1:$port" hello
+
+slow=$((port + 1))
+socat -t5 "UNIX-LISTEN:$dir/d/port-$slow.sock,fork" SYSTEM:"cat >/dev/null; sleep 1; echo late" &
+slow_service=$!
+socat "TCP-LISTEN:$((port + 2)),bind=127.0.0.1,reuseaddr,fork" SYSTEM:"echo mine" 2>/dev/null &
+mine=$!
+socat "UNIX-LISTEN:$dir/d/port-$((port + 2)).sock,fork" SYSTEM:"echo container" 2>/dev/null &
+other_service=$!
+eventually says "TCP:127.0.0.1:$((port + 2))" mine
+containers "$port tcp
+$slow tcp
+$((port + 2)) tcp
+"
+eventually listens $slow
+check "an answer may come long after the question" test "$(echo question | socat -t5 - TCP:127.0.0.1:$slow)" = late
+check "a port that is in use is left alone" says "TCP:127.0.0.1:$((port + 2))" mine
+check "and the log says so, once" eventually test "$(grep -c "forward port $((port + 2))" "$dir/log")" = 1
+kill $mine
+check "it is forwarded once it is free" eventually says "TCP:127.0.0.1:$((port + 2))" container
+kill $slow_service $other_service
 touch "$dir/down"
 pkill -P "$(pgrep -P $session -f berth-ports)" cat
 check "no port answers when Docker is gone" eventually not listens $port

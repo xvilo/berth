@@ -1,5 +1,5 @@
 use std::convert::Infallible;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use k8s_openapi::api::apps::v1::StatefulSet;
 use k8s_openapi::api::core::v1::Pod;
@@ -13,6 +13,9 @@ use crate::manifests::{DOCKER, ENGINES, REPO, engine_set};
 use crate::session::{Repo, engine_name};
 
 const LOOK_EVERY: Duration = Duration::from_mins(1);
+/// After this long without a container, status says where to look. It can be
+/// no more than a slow download.
+const SLOW: Duration = Duration::from_mins(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -45,8 +48,29 @@ impl Sessions {
         if !has_docker(set) {
             return Ok(None);
         }
-        let name = pod_name(&engine_name(&set.name_any()));
-        Ok(Some(describe(self.pods().get_opt(&name).await?.as_ref())))
+        let name = engine_name(&set.name_any());
+        let engine = self.sets().get_opt(&name).await?;
+        let pod = self.pods().get_opt(&pod_name(&name)).await?;
+        let mut docker = describe(pod.as_ref());
+        if docker.state == DockerState::Starting && docker.message.is_none() {
+            docker.message = match &engine {
+                None => Some(
+                    "there is no engine at the moment. berth tries to start one every minute, \
+                     and its log says so if that fails"
+                        .to_owned(),
+                ),
+                Some(engine) if !has_run(pod.as_ref()) && is_slow(engine, pod.as_ref()) => {
+                    Some(format!(
+                        "not running after {} minutes. Kubernetes says why in: kubectl -n {} \
+                         describe statefulset/{name} pod/{name}-0",
+                        SLOW.as_secs() / 60,
+                        self.namespace,
+                    ))
+                }
+                Some(_) => None,
+            };
+        }
+        Ok(Some(docker))
     }
 
     /// Looks after the Docker engines for as long as berth runs.
@@ -114,6 +138,28 @@ fn node<'a>(pods: &'a [Pod], set: &str) -> Option<&'a str> {
     let name = pod_name(set);
     let pod = pods.iter().find(|pod| pod.name_any() == name)?;
     pod.spec.as_ref()?.node_name.as_deref()
+}
+
+fn has_run(pod: Option<&Pod>) -> bool {
+    let statuses = pod
+        .and_then(|pod| pod.status.as_ref())
+        .and_then(|status| status.container_statuses.as_ref());
+    statuses.into_iter().flatten().any(|container| {
+        let state = container.state.as_ref();
+        state.is_some_and(|state| state.running.is_some()) || container.last_state.is_some()
+    })
+}
+
+fn is_slow(engine: &StatefulSet, pod: Option<&Pod>) -> bool {
+    let created = pod
+        .and_then(ResourceExt::creation_timestamp)
+        .or_else(|| engine.creation_timestamp());
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let (Some(created), Ok(now)) = (created, now) else {
+        return false;
+    };
+    let age = now.as_secs().cast_signed() - created.0.as_second();
+    age > SLOW.as_secs().cast_signed()
 }
 
 fn describe(pod: Option<&Pod>) -> Docker {
