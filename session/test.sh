@@ -54,9 +54,10 @@ case "$1" in
         pwd -P >"$FAKE/cwd"
         while [ $# -gt 0 ] && [ "$1" != --debug-file ]; do shift; done
         echo "2026-12-27T10:20:10.758Z [DEBUG] [bridge:api] something else" >>"$2"
-        [ ! -e "$FAKE/refusal" ] || cat "$FAKE/refusal" >>"$2"
         (: >"$2-session_1") 2>/dev/null && touch "$FAKE/session-log"
         trap 'sleep 0.3; echo "Environment preserved."; echo "signed off" >>"$FAKE/calls"; exit 0' TERM
+        [ ! -e "$FAKE/stubborn" ] || trap '' TERM
+        [ ! -e "$FAKE/refusal" ] || cat "$FAKE/refusal" >>"$2"
         # The way the real one draws its status, once a second.
         up=""
         while [ ! -e "$FAKE/crash" ]; do
@@ -623,11 +624,12 @@ check "and stops when asked to" eventually ended $session
 
 setup refused-again
 login
+touch "$dir/stubborn"
 echo "2026-12-27T10:20:10.759Z [DEBUG] [bridge] Session creation failed with status 403: elevated session requires a trusted device" >"$dir/refusal"
 refused_retry=1 launch="exec" session run >"$dir/log" 2>&1 &
 session=$!
-eventually state_is failed
-rm "$dir/refusal"
+check "it also fails when Remote Control doesn't stop when asked to" eventually state_is failed
+rm "$dir/refusal" "$dir/stubborn"
 check "it also tries again after a while" eventually state_is connected
 kill $session
 eventually ended $session

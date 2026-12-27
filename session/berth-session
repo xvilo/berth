@@ -310,7 +310,7 @@ show() {
 # When claude.ai doesn't let this pod start a session, Claude Code still prints its
 # link and looks connected. Only its debug log says it.
 watch_log() {
-    local line said
+    local line said pid
     while IFS= read -r line; do
         # From here on somebody may be at work in it.
         [[ $line != *"[bridge:init] Created initial session"* ]] || exec cat >/dev/null
@@ -324,7 +324,10 @@ watch_log() {
         fi
         echo "$said" >"$run_dir/problem"
         # Or the app shows a session that can't be used.
-        kill "$(cat "$run_dir/pid")" 2>/dev/null || true
+        pid=$(cat "$run_dir/pid")
+        kill "$pid" 2>/dev/null || true
+        # Without the pipes, or the end of Remote Control wouldn't be seen before this.
+        { sleep 3 && [ "$(cat "$run_dir/pid")" = "$pid" ] && kill -KILL "$pid"; } </dev/null >/dev/null 2>&1 &
     done
 }
 
@@ -404,8 +407,8 @@ run() {
         serve
         if [ -f "$run_dir/problem" ]; then
             rm -f "$run_dir/link"
-            set_state failed
             say "$(cat "$run_dir/problem")"
+            set_state failed
             wait_for_change
             continue
         fi
