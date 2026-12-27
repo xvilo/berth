@@ -36,7 +36,7 @@ phone ─ claude.ai ─ your Claude Code
 4. Add `BERTH_CLAUDE_SETTINGS` to `~/.claude/settings.json`, if there are any
 5. Get the skills from `BERTH_SKILLS`, if there are any
 6. Wait until the shared login is valid
-7. Loop `claude remote-control --name <repo> --spawn worktree --permission-mode <mode>`; the pod is ready once it reports connected
+7. Loop `claude remote-control --name <repo> --spawn worktree --permission-mode <mode>`, or `claude --continue --remote-control <repo>` for a single session; the pod is ready once it reports connected
 
 **When claude.ai refuses a session,** Claude Code shows its link and looks connected.
 Only its debug log has the 403, so `berth-session` reads that:
@@ -53,6 +53,34 @@ Only its debug log has the 403, so `berth-session` reads that:
 Seen with Claude Code 2.1.358, against a stand-in for claude.ai that answers as
 the real one did. None of it is documented, and if it changes, such a session
 looks connected again, as before.
+
+**A single session** (`remoteControl: single`) is there for trusted devices. With
+`claude remote-control`, Claude Code 2.1.358 sends its device token when it registers
+the environment, but not when it starts a session, and claude.ai answers that with
+the 403. `claude --remote-control` sends it when it connects to its session.
+
+- **Not `claude --bg`,** which needs no terminal. Such a session belongs to a
+  supervisor of Claude Code's own, which usually stops it after about an hour without work.
+  Then it is gone from the app, and nobody can wake it from there. In the
+  foreground it stops, starts and signs off as the server does.
+- **`script` gives it a terminal,** with input that never comes. Its screen isn't
+  logged. What `berth-session` knows comes from the debug log: the session, whether
+  it is connected, and why not.
+- **Nobody can answer a question on that screen.** The known ones are answered: MCP
+  servers of the repository, which the server starts without asking too, and
+  `bypassPermissions`, which somebody chose in berth's settings. With any other, it
+  doesn't connect within two minutes; it has then failed, and the message has the
+  text on the screen.
+- **`--continue` brings it back** after a restart, with the same link. It takes the
+  last conversation in the checkout, also after `/clear`. So `berth-session login`
+  runs in another directory. Before the first message there is nothing to continue,
+  and a restart gives a new link.
+- **When Claude Code gives up on the connection,** it gets two minutes to come back,
+  as Claude may be at work, and then starts again.
+
+Tested with the real Claude Code against a stand-in for claude.ai, in each permission
+mode. Whether claude.ai accepts it is known from one organization with trusted
+devices, where the same command worked by hand.
 
 **Config** (Helm values → config file): allowed repos (globs, empty = none), max sessions (5), image, volume size, resources, permission mode (`default`). Docker on request. Per-repo rules can override image, Docker, env, `envFrom` secrets, resources and token secret. The last one matters because a fine-grained token covers one owner, so `acme-labs` needs its own.
 

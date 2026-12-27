@@ -88,6 +88,13 @@ says "all can have Docker" "$docker" always .session.docker.mode
 says "a rule can forbid it" "$docker" never '.rules[0].docker'
 check "another mode is an error" not render -f ci/test-values.yaml --set session.docker.mode=on
 check "also in a rule" not render -f ci/test-values.yaml --set 'rules[0].docker=on'
+says "nothing about Remote Control unless it is another way" "$off" null .session.remoteControl
+single=$(render_json -f ci/test-values.yaml --set session.remoteControl=single) || exit
+says "all sessions can be single ones" "$single" single .session.remoteControl
+single=$(render_json -f ci/docker-values.yaml --set 'rules[0].remoteControl=single' --set session.remoteControl=null) || exit
+says "or those of a rule, also with values from before" "$single" single '.rules[0].remoteControl'
+check "another way is an error" not render -f ci/test-values.yaml --set session.remoteControl=bg
+check "in a rule too" not render -f ci/test-values.yaml --set 'rules[0].remoteControl=bg'
 # What --reuse-values leaves after an upgrade from a chart without Docker, and
 # from one that had "enabled".
 older() { render -f ci/test-values.yaml --set session.docker.mode=null "$@" 2>&1; }

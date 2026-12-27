@@ -17,7 +17,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
 use kube::{Resource, ResourceExt};
 use serde_json::json;
 
-use crate::config::{Docker, HostKind, SessionSpec, Skills};
+use crate::config::{Docker, HostKind, RemoteControl, SessionSpec, Skills};
 use crate::github::Access;
 use crate::session::{Branch, GITHUB, Repo, engine_name};
 
@@ -489,6 +489,10 @@ fn env(repo: &Repo, branch: Option<&Branch>, spec: &SessionSpec) -> Vec<EnvVar> 
     ]);
     let optional = [
         ("BERTH_BRANCH", branch.map(ToString::to_string)),
+        (
+            "BERTH_REMOTE_CONTROL",
+            (spec.remote_control == RemoteControl::Single).then(|| "single".to_owned()),
+        ),
         ("BERTH_GIT_USER_NAME", spec.git_user_name.clone()),
         ("BERTH_GIT_USER_EMAIL", spec.git_user_email.clone()),
     ];
@@ -998,6 +1002,16 @@ session:
         assert_eq!(security.run_as_non_root, Some(true));
         assert_eq!(security.run_as_user, Some(1000));
         assert_eq!(security.fs_group, Some(1000));
+    }
+
+    #[test]
+    fn only_a_single_session_says_how_it_connects() {
+        assert_eq!(env(&build(None), "BERTH_REMOTE_CONTROL"), None);
+        let spec = Config::parse(&format!("{CONFIG}  remoteControl: single\n"))
+            .unwrap()
+            .session;
+        let set = stateful_set("id", &"octo/harbor".parse().unwrap(), None, None, &spec);
+        assert_eq!(env(&set, "BERTH_REMOTE_CONTROL").as_deref(), Some("single"));
     }
 
     #[test]

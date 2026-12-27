@@ -83,6 +83,15 @@ The number is that of the host, since a mountPath can't hold every host.
 {{- toJson $apps }}
 {{- end }}
 
+{{/* How sessions connect to claude.ai. */}}
+{{- define "berth.remoteControl" -}}
+{{- $way := default "server" .way }}
+{{- if not (has $way (list "server" "single")) }}
+{{- fail (printf "%s: remoteControl has to be server or single, not %v" .at .way) }}
+{{- end }}
+{{- $way }}
+{{- end }}
+
 {{/* Which sessions get a Docker engine, unless a rule says otherwise. */}}
 {{- define "berth.dockerMode" -}}
 {{- $docker := default dict .Values.session.docker }}
@@ -143,6 +152,12 @@ session:
   storageClass: {{ . }}
   {{- end }}
   permissionMode: {{ .permissionMode }}
+  {{- if ne (include "berth.remoteControl" (dict "at" "session" "way" .remoteControl)) "server" }}
+  remoteControl: {{ .remoteControl }}
+  {{- end }}
+  {{- range $.Values.rules }}
+  {{- $_ := include "berth.remoteControl" (dict "at" "rules" "way" .remoteControl) }}
+  {{- end }}
   {{- with .git.userName }}
   gitUserName: {{ . | quote }}
   {{- end }}

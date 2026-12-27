@@ -58,6 +58,10 @@ session:
     userEmail: ""
   # default, acceptEdits, plan, auto, dontAsk or bypassPermissions.
   permissionMode: default
+  # server is "claude remote-control", where you can start more sessions from the
+  # app. single is "claude --remote-control", which is one session. Use that when
+  # your organization or account requires trusted devices.
+  remoteControl: server
   volume:
     size: 20Gi
     storageClass: ""
@@ -129,6 +133,7 @@ rules: []
 # - repos: [my-org/*]
 #   image: ghcr.io/my-org/session:1
 #   permissionMode: auto
+#   remoteControl: single
 #   docker: always # or onRequest, or never
 #   tokenSecret: { name: my-org-github, key: token }
 #   env: { APP_ENV: dev }

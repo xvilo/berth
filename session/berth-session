@@ -9,9 +9,14 @@ set -euo pipefail
 run_dir=${BERTH_RUN_DIR:-/tmp/berth}
 retry=${BERTH_RETRY_SECONDS:-10}
 refused_retry=${BERTH_REFUSED_RETRY_SECONDS:-300}
+connect_time=${BERTH_CONNECT_SECONDS:-120}
 name=${BERTH_REPO##*/}
 checkout="$HOME/src/$name"
+login_dir="$HOME/.berth/login"
 ports=
+remote_control=${BERTH_REMOTE_CONTROL:-server}
+title=$name
+[ -z "${BERTH_BRANCH:-}" ] || title="$name ($BERTH_BRANCH)"
 git_host=${BERTH_GIT_HOST:-github.com}
 
 say() { echo "berth: $*"; }
@@ -96,10 +101,10 @@ install_claude() {
 answer_prompts() {
     local config="$HOME/.claude.json"
     [ -s "$config" ] || echo '{}' >"$config"
-    edit_config --arg dir "$checkout" '
+    edit_config --arg dir "$checkout" --arg login "$login_dir" '
         .hasCompletedOnboarding = true
         | .remoteDialogSeen = true
-        | .projects[$dir].hasTrustDialogAccepted = true'
+        | .projects[$dir, $login].hasTrustDialogAccepted = true'
 }
 
 edit_config() {
@@ -310,25 +315,110 @@ show() {
 # When claude.ai doesn't let this pod start a session, Claude Code still prints its
 # link and looks connected. Only its debug log says it.
 watch_log() {
-    local line said pid
+    local line said
     while IFS= read -r line; do
         # From here on somebody may be at work in it.
         [[ $line != *"[bridge:init] Created initial session"* ]] || exec cat >/dev/null
         [[ $line == *"[bridge] Session creation failed with status 403"* ]] || continue
         said=${line#*status 403}
-        said="claude.ai refused to start a session: ${said#: }"
-        if [[ $said == *"trusted device"* ]]; then
-            said+=". Your organization or account only allows Remote Control on trusted devices. Sign in"
-            said+=" again in this pod: kubectl exec -it $HOSTNAME -- berth-session login"
-            said+=" (claude auth login is not enough). The session then tries again by itself"
-        fi
-        echo "$said" >"$run_dir/problem"
+        refused "${said#: }"
         # Or the app shows a session that can't be used.
-        pid=$(cat "$run_dir/pid")
-        kill "$pid" 2>/dev/null || true
-        # Without the pipes, or the end of Remote Control wouldn't be seen before this.
-        { sleep 3 && [ "$(cat "$run_dir/pid")" = "$pid" ] && kill -KILL "$pid"; } </dev/null >/dev/null 2>&1 &
+        end_claude
     done
+}
+
+refused() {
+    local said="claude.ai refused to start a session: $1"
+    if [[ $said == *"trusted device"* ]]; then
+        said+=". Your organization or account only allows Remote Control on trusted devices."
+        if [ "$remote_control" = server ]; then
+            said+=" The way this session starts doesn't tell claude.ai that this is one. Set"
+            said+=" remoteControl: single in berth's settings, for all sessions or in a rule, and start"
+            said+=" the session again. Until then, signing in again can help for a few minutes:"
+        else
+            said+=" Sign in again in this pod (claude auth login is not enough):"
+        fi
+        said+=" kubectl exec -it $HOSTNAME -- berth-session login"
+    fi
+    echo "$said" >"$run_dir/problem"
+}
+
+end_claude() {
+    local pid
+    pid=$(cat "$run_dir/pid")
+    kill "$pid" 2>/dev/null || true
+    # Without the pipes, or the end of Remote Control wouldn't be seen before this.
+    { sleep 3 && [ "$(cat "$run_dir/pid")" = "$pid" ] && kill -KILL "$pid"; } </dev/null >/dev/null 2>&1 &
+}
+
+# The same for a single session. That one draws a whole screen, so all that berth
+# knows comes from the log. It has until the deadline to connect, at the start and
+# after it lost the connection for good.
+watch_single() {
+    local line said id="" reason="" was_connected="" deadline=$((SECONDS + connect_time)) left
+    while true; do
+        left=()
+        if [ -n "$deadline" ]; then
+            left=(-t $((deadline > SECONDS ? deadline - SECONDS : 0)))
+            # Zero would only look whether there is something to read.
+            [ "${left[1]}" -gt 0 ] || break
+        fi
+        if ! IFS= read -r "${left[@]}" line; then
+            [ -n "$deadline" ] && [ "$SECONDS" -ge "$deadline" ] && break
+            return 0
+        fi
+        # Only what Claude Code says itself, not what it quotes.
+        [[ $line =~ ^[^\ ]+\ \[[A-Z]+\]\ (\[(remote-bridge|bridge:repl|code-session)\]\ .*) ]] || continue
+        said=${BASH_REMATCH[1]}
+        : >"$run_dir/began"
+        case "$said" in
+            "[remote-bridge] Created session cse_"* | "[remote-bridge] Reattaching to session cse_"*)
+                id=${said#*cse_}
+                id=${id%%[^A-Za-z0-9]*}
+                ;;
+            "[code-session] "*" failed"*) reason=${said#"[code-session] "} ;;
+            "[bridge:repl] handleStateChange state=connected"*)
+                [ -n "$deadline" ] || continue
+                deadline=
+                was_connected=1
+                echo "https://claude.ai/code/session_$id" >"$run_dir/link"
+                say "connected: $(cat "$run_dir/link")"
+                set_state connected
+                ;;
+            "[bridge:repl] handleStateChange state=failed"*)
+                [ -n "$reason" ] || reason=${said#*detail=}
+                if [ -n "$was_connected" ]; then
+                    # Claude may be at work, and can come back by itself.
+                    [ -z "$deadline" ] || continue
+                    say "lost the connection: $reason"
+                    set_state starting
+                    deadline=$((SECONDS + connect_time))
+                    continue
+                fi
+                if [[ $reason == *" failed 403: "* ]]; then
+                    refused "${reason#* failed 403: }"
+                else
+                    say "could not connect: $reason"
+                fi
+                end_claude
+                exec cat >/dev/null
+                ;;
+        esac
+    done
+    if [ -z "$was_connected" ] && [ -n "$id" ]; then
+        say "started a session, but could not connect to it"
+    elif [ -z "$was_connected" ]; then
+        : >"$run_dir/began"
+        echo "Claude Code did not connect within $connect_time seconds. Its screen says: $(screen)" >"$run_dir/problem"
+    fi
+    end_claude
+    exec cat >/dev/null
+}
+
+# What is on it in the end, in plain text.
+screen() {
+    LC_ALL=C sed 's/\x1b\[[0-9;?<>=]*[A-Za-z]/ /g; s/\x1b\][^\x07\x1b]*\(\x07\|\x1b\\\)/ /g; s/[^ -~]/ /g' "$run_dir/screen" |
+        tr -s ' \n' ' ' | tail -c 500
 }
 
 login_version() { cksum <"$CLAUDE_SECURESTORAGE_CONFIG_DIR/.credentials.json" 2>/dev/null || true; }
@@ -344,14 +434,18 @@ wait_for_change() {
 }
 
 serve() {
-    local title=$name
-    [ -n "${BERTH_BRANCH:-}" ] && title="$name ($BERTH_BRANCH)"
     cd "$checkout"
-    rm -f "$run_dir/link" "$run_dir/problem"
+    rm -f "$run_dir/link" "$run_dir/problem" "$run_dir/began"
     # With a debug log, Claude Code also keeps one for each session, and a copy of
     # what is said in it. Those would fill the disk. Next to a file descriptor
     # there can be no other file, and a file can't be used as a directory.
     [ -e "$HOME/.claude/child-logs" ] || { mkdir -p "$HOME/.claude" && : >"$HOME/.claude/child-logs"; }
+    if [ "$remote_control" = single ]; then
+        serve_single --continue
+        # It ends right away when there is no conversation yet.
+        if [ ! -f "$run_dir/began" ]; then serve_single; fi
+        return
+    fi
     # shellcheck disable=SC2016
     bash -c 'echo $$ >"$0"; exec claude "$@"' "$run_dir/pid" \
         remote-control --name "$title" --spawn worktree \
@@ -359,6 +453,34 @@ serve() {
         </dev/null 2>&1 3> >(watch_log) | show &
     wait $! || true
     rm -f "$run_dir/pid"
+}
+
+# Claude Code as in a terminal, with Remote Control on. It wants a real one, with
+# input that doesn't end, though nobody types in it.
+serve_single() {
+    [ -p "$run_dir/keys" ] || mkfifo "$run_dir/keys"
+    # Not in the pipeline, where it would be a child of script, which then doesn't
+    # see its own child end.
+    exec 4> >(watch_single)
+    script -qec "exec berth-session terminal $*" /dev/null \
+        <>"$run_dir/keys" 2>&1 3>&4 4>&- |
+        { dd bs=4096 count=1000 status=none >"$run_dir/screen"; exec cat >/dev/null; } 4>&- &
+    exec 4>&-
+    wait $! || true
+    rm -f "$run_dir/pid"
+}
+
+# What runs in that terminal.
+terminal() {
+    # The server starts the MCP servers of a repository without asking, too.
+    local settings='{"enableAllProjectMcpServers":true}'
+    [ "$BERTH_PERMISSION_MODE" != bypassPermissions ] ||
+        settings='{"enableAllProjectMcpServers":true,"skipDangerousModePermissionPrompt":true}'
+    echo $$ >"$run_dir/pid"
+    stty rows 50 cols 200
+    export TERM=xterm-256color
+    exec claude "$@" --remote-control "$title" --settings "$settings" \
+        --permission-mode "$BERTH_PERMISSION_MODE" --debug-file /dev/fd/3
 }
 
 # Remote Control needs about a second to tell claude.ai that it goes offline.
@@ -420,9 +542,10 @@ run() {
 }
 
 # Only /login makes this pod a trusted device, which some organizations ask for.
-# In the checkout, where Claude Code doesn't first ask whether to trust it.
+# Not in the checkout, or a single session would go on with this conversation.
 login() {
-    cd "$checkout"
+    mkdir -p "$login_dir"
+    cd "$login_dir"
     exec claude /login
 }
 
@@ -467,6 +590,7 @@ case "${1:-}" in
     run) run ;;
     ready) [ "$(state)" = connected ] ;;
     login) login ;;
+    terminal) terminal "${@:2}" ;;
     status) status ;;
     credential) credential "${2:-}" ;;
     *)

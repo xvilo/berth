@@ -92,18 +92,39 @@ any session's pod.
 
 **Trusted devices.** An organization, or your own account, can
 [require trusted devices](https://code.claude.com/docs/en/remote-control#trusted-devices)
-for Remote Control. `claude auth login` doesn't make a pod one, and claude.ai then
-refuses its sessions. Such a session is `failed`, and its message in
-`session_status` and `list_sessions` says so. Sign in with this instead:
+for Remote Control. claude.ai then refuses to start sessions: they are `failed`, and
+their message in `session_status` and `list_sessions` says so. Two things are needed:
+
+```yaml
+session:
+  remoteControl: single # or in a rule, for some repositories
+```
+
+and a sign-in with this, in the pod of any session:
 
 ```sh
 kubectl -n berth exec -it <session>-0 -- berth-session login
 ```
 
-It opens Claude Code's own `/login`; leave with `/exit` afterwards. The session
-tries again within seconds. Claude Code's documentation also asks for a sign-in of
-at most 18 hours old in this case, so a session that starts later can be refused
-until you sign in again.
+That opens Claude Code's own `/login`, which makes the pod a trusted device;
+`claude auth login` doesn't. Leave with `/exit` afterwards. The session tries again
+within seconds. Claude Code's documentation also asks for a sign-in of at most 18
+hours old in this case, so a session that starts later can be refused until you
+sign in again.
+
+`single` starts `claude --remote-control` instead of `claude remote-control`, because
+the latter (seen in 2.1.358) doesn't tell claude.ai which device it is on when it
+starts a session. The differences:
+
+| | `server`, the default | `single` |
+|---|---|---|
+| Sessions in the app | Several, new ones each in a worktree of their own | One, in the checkout |
+| The link | To all of them | To that one |
+| After a restart of the pod | The same environment | The same session, with its conversation |
+
+Sessions that already run stay as they are; stop them and start them again. An image
+of your own needs a `berth-session` base image from the same version as berth, or
+later.
 
 ### A GitHub App instead of a token
 
@@ -397,6 +418,7 @@ rules:
     image: ghcr.io/my-org/session:1
     envFromSecrets: [my-org-env]
     permissionMode: auto
+    remoteControl: single
     docker: always
     resources: { limits: { memory: 16Gi } }
     skills: { repos: [{ repo: my-org/skills }] }
