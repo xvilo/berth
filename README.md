@@ -28,7 +28,7 @@ berth is not made or endorsed by Anthropic.
 
 | Tool | |
 |---|---|
-| `start_session(repo, branch?, access?)` | Starts a session, or returns the one there already is for that repository and branch. `repo` is `owner/name` on github.com, and elsewhere a URL or `gitlab.com/group/name`. With a [GitHub App](#a-github-app-instead-of-a-token), `access` can be `read` |
+| `start_session(repo, branch?, access?, docker?)` | Starts a session, or returns the one there already is for that repository and branch. `repo` is `owner/name` on github.com, and elsewhere a URL or `gitlab.com/group/name`. With a [GitHub App](#a-github-app-instead-of-a-token), `access` can be `read`. With `docker`, the session gets a [Docker engine](#docker) |
 | `list_sessions()` | |
 | `session_status(id)` | State, link, work that isn't pushed yet, last log lines, and how its [Docker](#docker) engine is doing |
 | `stop_session(id, discard_work?)` | Deletes pod and checkout. Refuses while there is work that isn't pushed, unless `discard_work` is set |
@@ -225,17 +225,26 @@ To avoid that, keep sessions on one architecture with
 
 ## Docker
 
-```yaml
-rules:
-  - repos: [my-user/app]
-    docker: true          # or session.docker.enabled for all of them
-```
+Ask for a session with Docker, and the Claude that starts it sets `docker` in
+`start_session`. It can also do so by itself when it sees that the work needs
+containers.
 
 Such a session gets a real Docker engine of its own, in a second pod on the
 same node. `docker run`, `docker build`, compose and Testcontainers work as on
 your own machine: `-v $PWD:/app` is the checkout, and a published port answers
-on localhost. A session that was already running gets it after a stop and a new
-start.
+on localhost. A session that already runs without Docker can't get it later:
+berth then says to stop that one and start it again.
+
+You decide who can have it, and a rule can change that for some repositories:
+
+```yaml
+session:
+  docker:
+    mode: onRequest # the default; always gives it to all sessions, never to none
+rules:
+  - repos: [my-user/app]
+    docker: always
+```
 
 It needs Kubernetes 1.33, containerd 2.0, runc 1.2 and Linux 6.3 or later, and a
 `session.volume.storageClass` that isn't NFS. Most nodes need no setup, but some
@@ -245,8 +254,13 @@ distributions, such as Talos, limit user namespaces until you raise
 the `baseline` or `restricted` Pod Security Standard refuses it. When the engine
 doesn't start, `session_status` says why, or which `kubectl` command does.
 
-If you upgrade berth from 0.2.0 with `helm upgrade --reuse-values`, use
-`--reset-then-reuse-values` instead, or the new settings are missing.
+**Upgrading from before 0.5.0:** `session.docker.enabled` is now
+`session.docker.mode`, and `docker: true` and `docker: false` in a rule are now
+`docker: always` and `docker: never`. The chart refuses the old ones. You can
+also leave them out, and let sessions ask. With `helm upgrade`, use
+`--reset-then-reuse-values` instead of `--reuse-values`, or the new settings are
+missing. Sessions that run keep the Docker they have, unless it is now `never`:
+then an engine that goes away doesn't come back.
 
 - **Files:** only what is under `/home/agent` is shared. `-v /tmp/x:/x` gives an
   empty directory.
@@ -368,7 +382,7 @@ rules:
     image: ghcr.io/my-org/session:1
     envFromSecrets: [my-org-env]
     permissionMode: auto
-    docker: true
+    docker: always
     resources: { limits: { memory: 16Gi } }
     skills: { repos: [{ repo: my-org/skills }] }
     claudeSettings: { model: opus }
@@ -404,7 +418,7 @@ receivers:
 | `berth_sessions_readable` | | 0 while berth can't list the sessions; the other gauges about sessions are then absent |
 | `berth_session_limit` | | `maxSessions` |
 | `berth_oldest_session_created_timestamp_seconds` | | |
-| `berth_session_starts_total` | `outcome` | `started`, `existing`, `invalid`, `not_allowed`, `limit_reached`, `still_stopping`, `access_not_limited`, `github`, `error` |
+| `berth_session_starts_total` | `outcome` | `started`, `existing`, `invalid`, `not_allowed`, `limit_reached`, `still_stopping`, `access_not_limited`, `docker_not_allowed`, `without_docker`, `github`, `error` |
 | `berth_session_stops_total` | `outcome` | `stopped`, `discarded`, `not_found`, `unsaved_work`, `unchecked`, `error` |
 | `berth_session_connect_seconds` | | Histogram: from the start until first connected. Leaves out sessions that waited for a login, and those starting while berth itself restarted |
 | `berth_mcp_calls_total` | `tool`, `result` | `ok` or `error`; a refusal is an `error` |
@@ -423,7 +437,8 @@ chart's NetworkPolicy keeps session pods from it, and
 ## Security
 
 - Whoever has berth's token can start sessions for allowed repositories, and
-  read and remove sessions. It can't choose what else is in a pod.
+  read and remove sessions. They can give a session a [Docker](#docker) engine,
+  unless `session.docker.mode` is `never`, but not choose what else is in a pod.
 - **A session trusts its repository.** Nobody is there to answer Claude Code's
   trust question, so berth answers it: the repository's own hooks and settings
   apply. Code in a session can read your Claude login and the session's git

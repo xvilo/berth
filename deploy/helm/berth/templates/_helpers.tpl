@@ -83,15 +83,36 @@ The number is that of the host, since a mountPath can't hold every host.
 {{- toJson $apps }}
 {{- end }}
 
-{{/* Not empty when some sessions get a Docker engine. */}}
-{{- define "berth.usesDocker" -}}
+{{/* Which sessions get a Docker engine, unless a rule says otherwise. */}}
+{{- define "berth.dockerMode" -}}
 {{- $docker := default dict .Values.session.docker }}
-{{- $uses := $docker.enabled }}
+{{- $mode := default "never" $docker.mode }}
+{{- /* Up to 0.4 there was "enabled". --reuse-values brings it along, without a mode. */}}
+{{- if or $docker.enabled (and $docker.mode (not (kindIs "invalid" $docker.enabled))) }}
+{{- fail "session.docker.enabled is gone. Leave it out, and set session.docker.mode to always, onRequest or never. With helm upgrade, use --reset-then-reuse-values instead of --reuse-values" }}
+{{- end }}
+{{- if not (has $mode (list "never" "onRequest" "always")) }}
+{{- fail (printf "session.docker.mode has to be never, onRequest or always, not %v" $mode) }}
+{{- end }}
+{{- $mode }}
+{{- end }}
+
+{{/* Not empty when some sessions can get a Docker engine. */}}
+{{- define "berth.usesDocker" -}}
+{{- $uses := ne (include "berth.dockerMode" .) "never" }}
 {{- range .Values.rules }}
-{{- if .docker }}{{ $uses = true }}{{ end }}
+{{- if not (kindIs "invalid" .docker) }}
+{{- if kindIs "bool" .docker }}
+{{- fail (printf "rules: docker: %v is now docker: %s" .docker (ternary "always, or onRequest for sessions that ask for it" "never" .docker)) }}
+{{- end }}
+{{- if not (has .docker (list "never" "onRequest" "always")) }}
+{{- fail (printf "rules: docker has to be never, onRequest or always, not %v" .docker) }}
+{{- end }}
+{{- if ne .docker "never" }}{{ $uses = true }}{{ end }}
+{{- end }}
 {{- end }}
 {{- if $uses }}
-{{- if not $docker.image }}
+{{- if not (default dict .Values.session.docker).image }}
 {{- fail "session.docker has no image. With helm upgrade, use --reset-then-reuse-values instead of --reuse-values" }}
 {{- end }}
 {{- "yes" }}
@@ -143,7 +164,7 @@ session:
   {{- if include "berth.usesDocker" $ }}
   {{- with .docker }}
   docker:
-    enabled: {{ .enabled }}
+    mode: {{ include "berth.dockerMode" $ }}
     image: {{ printf "%s:%s" .image.repository (default $.Chart.AppVersion .image.tag) | quote }}
     imagePullPolicy: {{ .image.pullPolicy }}
     storageSize: {{ .storageSize }}

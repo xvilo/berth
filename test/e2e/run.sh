@@ -101,8 +101,9 @@ session:
     storageSize: 5Gi
 rules:
   - repos: [me/docker]
-    docker: true
     skills: { repos: [{ repo: anthropics/skills, skills: [docx] }] }
+  - repos: [me/plain]
+    docker: never
 login: { accessMode: ReadWriteOnce, size: 10Mi }
 metrics: { enabled: true }
 V
@@ -116,6 +117,9 @@ eventually metric_is berth_sessions_readable 1
 
 step "a repository that isn't allowed is refused"
 [ "$(call start_session '{"repo":"other/x"}' | jq .isError)" = true ] || fail "was allowed"
+
+step "Docker is refused where it is not allowed"
+[ "$(call start_session '{"repo":"me/plain","docker":true}' | jq .isError)" = true ] || fail "was allowed"
 
 step "a session starts, waits for the login, then connects"
 id=$(call start_session '{"repo":"me/app"}' | jq -r .structuredContent.id)
@@ -132,6 +136,9 @@ k logs "$id-0" | grep -q "token for .* isn't there" || fail "didn't say so"
 
 step "Claude Code's settings are there"
 in_pod 'jq -r .attribution.commit ~/.claude/settings.json | grep -qxF "\$(HOME)"' || fail "not as they were written"
+
+step "a session that runs without Docker is not passed off as one with it"
+call start_session '{"repo":"me/app","docker":true}' | jq -r ".content[0].text" | grep -q "without Docker" || fail "not refused"
 
 step "the pod has no way into the cluster"
 in_pod '! [ -e /var/run/secrets/kubernetes.io ]' || fail "has a service account token"
@@ -166,7 +173,7 @@ step "a session without Docker has no engine"
 eventually gone pvc "home-$id-0"
 
 step "a session with Docker gets an engine of its own"
-id=$(call start_session '{"repo":"me/docker"}' | jq -r .structuredContent.id)
+id=$(call start_session '{"repo":"me/docker","docker":true}' | jq -r .structuredContent.id)
 engine=docker--${id##*-}
 docker_state() { call session_status "{\"id\":\"$id\"}" | jq -r .structuredContent.docker.state; }
 docker_is() { [ "$(docker_state)" = "$1" ]; }

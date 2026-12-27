@@ -77,16 +77,31 @@ check_json "no more rights in the cluster" "$on$off" \
 docker=$(render_json -f ci/docker-values.yaml) || exit
 config='map(select(.kind == "ConfigMap"))[0].data["config.yaml"]'
 says() { check "$1" grep -qx "$3" <(jq -sr "$config" <<<"$2" | yq "$4"); }
-says "no Docker unless asked, which an older berth wouldn't know" "$off" null .session.docker
-rule=$(render_json -f ci/test-values.yaml -f - <<<'rules: [{ repos: [my-user/app], docker: true }]') || exit
-says "a rule can turn it on" "$rule" ghcr.io/xvilo/berth-docker '.session.docker.image | split(":") | .[0]'
-says "for no other repository" "$rule" false .session.docker.enabled
-# What --reuse-values leaves after an upgrade from a chart without Docker.
+says "a session gets Docker when it asks" "$off" onRequest .session.docker.mode
+says "that is without rules" "$off" null '.rules[0].docker'
+never=$(render_json -f ci/test-values.yaml --set session.docker.mode=never) || exit
+says "nothing about Docker when nobody may have it" "$never" null .session.docker
+rule=$(render_json -f ci/test-values.yaml --set session.docker.mode=never -f - <<<'rules: [{ repos: [my-user/app], docker: onRequest }]') || exit
+says "a rule can allow it" "$rule" ghcr.io/xvilo/berth-docker '.session.docker.image | split(":") | .[0]'
+says "for no other repository" "$rule" never .session.docker.mode
+says "all can have Docker" "$docker" always .session.docker.mode
+says "a rule can forbid it" "$docker" never '.rules[0].docker'
+check "another mode is an error" not render -f ci/test-values.yaml --set session.docker.mode=on
+check "also in a rule" not render -f ci/test-values.yaml --set 'rules[0].docker=on'
+# What --reuse-values leaves after an upgrade from a chart without Docker, and
+# from one that had "enabled".
+older() { render -f ci/test-values.yaml --set session.docker.mode=null "$@" 2>&1; }
 check "values from before Docker still work" render -f ci/test-values.yaml --set session.docker=null
-check "turning it on with those is an error that helps" grep -q reset-then-reuse-values \
-    <(render -f ci/test-values.yaml --set session.docker.image=null --set session.docker.enabled=true 2>&1)
-says "Docker can be turned on" "$docker" true .session.docker.enabled
-says "a rule can turn it off" "$docker" false '.rules[0].docker'
+check "allowing it with those is an error that helps" grep -q "no image.*reset-then-reuse-values" \
+    <(older --set session.docker.image=null --set 'rules[0].docker=always')
+says "Docker that was off stays off" "$(older --set session.docker.enabled=false | yq -o json -I 0)" null .session.docker
+check "Docker that was on is an error that helps" grep -q "session.docker.mode" <(older --set session.docker.enabled=true)
+for was in true false; do
+    check "enabled: $was in your own values too" grep -q "session.docker.mode" \
+        <(render -f ci/test-values.yaml --set session.docker.enabled=$was 2>&1)
+    check "and docker: $was in a rule" grep -q "docker: $was is now" \
+        <(render -f ci/test-values.yaml --set "rules[0].docker=$was" 2>&1)
+done
 says "the engine is of the same version as berth" "$docker" \
     "ghcr.io/xvilo/berth-docker:$(yq .appVersion Chart.yaml)" .session.docker.image
 says "a memory limit for the engine" "$docker" 4Gi .session.docker.resources.limits.memory

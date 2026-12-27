@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 
-use crate::config::{Config, HostKind};
+use crate::config::{Config, DockerMode, HostKind};
 use crate::github::{self, Access, App, Token};
 use crate::manifests::{
     ACCESS, BRANCH, CONTAINER, REPO, SELECTOR, home_claim_name, stateful_set, token_secret,
@@ -122,6 +122,16 @@ pub enum Error {
          give the session what that token allows"
     )]
     AccessNotLimited(Repo),
+    #[error(
+        "berth's settings don't allow Docker for {0}. Leave out docker to start the session \
+         without it"
+    )]
+    DockerNotAllowed(Repo),
+    #[error(
+        "{0} already runs without Docker, which can't be added to it. To get it, stop that \
+         session and start it again with docker"
+    )]
+    WithoutDocker(String),
     #[error(transparent)]
     GitHub(#[from] github::Error),
     #[error("Kubernetes: {0}")]
@@ -185,6 +195,7 @@ impl Sessions {
         repo: &Repo,
         branch: Option<&Branch>,
         access: Access,
+        docker: bool,
     ) -> Result<Session, Error> {
         match self.config.host_kind(repo.host()) {
             None => {
@@ -201,6 +212,8 @@ impl Sessions {
         if !self.config.allows(repo) {
             return Err(Error::NotAllowed(repo.clone()));
         }
+        let mut spec = self.config.session_for(repo);
+        let mode = spec.docker_mode();
         let id = session_id(repo, branch);
         let _changing = self.changing.lock().await;
 
@@ -211,10 +224,21 @@ impl Sessions {
                 Err(Error::StillStopping(id))
             } else if access == Access::Read && session.access.is_none() {
                 Err(Error::AccessNotLimited(repo.clone()))
+            } else if docker && !engines::has_docker(&set) {
+                Err(match mode {
+                    DockerMode::Never => Error::DockerNotAllowed(repo.clone()),
+                    _ => Error::WithoutDocker(id),
+                })
             } else {
                 self.metrics.found_existing();
                 Ok(session)
             };
+        }
+        if docker && mode == DockerMode::Never {
+            return Err(Error::DockerNotAllowed(repo.clone()));
+        }
+        if !docker && mode != DockerMode::Always {
+            spec.docker = None;
         }
         let claims: Api<PersistentVolumeClaim> =
             Api::namespaced(self.client.clone(), &self.namespace);
@@ -230,7 +254,6 @@ impl Sessions {
             return Err(Error::LimitReached(max));
         }
 
-        let spec = self.config.session_for(repo);
         let set = if spec.token_secret.is_some() {
             if access == Access::Read {
                 return Err(Error::AccessNotLimited(repo.clone()));
@@ -244,7 +267,7 @@ impl Sessions {
             return Err(Error::NoToken(repo.clone()));
         };
         self.metrics.started(&id);
-        if let Some(docker) = spec.docker() {
+        if let Some(docker) = &spec.docker {
             self.start_engine(&set, docker).await;
         }
         tracing::info!(%id, %repo, "session started");

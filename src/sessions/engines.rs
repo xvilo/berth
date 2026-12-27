@@ -8,7 +8,7 @@ use kube::{Resource, ResourceExt};
 use serde::Serialize;
 
 use super::{Error, Sessions, State, ours, pod_name, pod_state};
-use crate::config;
+use crate::config::{self, DockerMode};
 use crate::manifests::{DOCKER, ENGINES, REPO, engine_set};
 use crate::session::{Repo, engine_name};
 
@@ -56,7 +56,7 @@ impl Sessions {
             docker.message = match &engine {
                 None if set.meta().deletion_timestamp.is_some() => None,
                 None if self.docker_for(set).is_none() => Some(
-                    "there is no engine, and berth's settings no longer have one. Stop this \
+                    "there is no engine, and berth's settings no longer allow one. Stop this \
                      session and start it again to go on without Docker"
                         .to_owned(),
                 ),
@@ -131,14 +131,15 @@ impl Sessions {
         Ok(())
     }
 
-    /// The settings for a new engine, if berth still has any.
+    /// The settings for a new engine, if the session may still have one.
     fn docker_for(&self, set: &StatefulSet) -> Option<config::Docker> {
         let repo: Repo = set.annotations().get(REPO)?.parse().ok()?;
-        self.config.session_for(&repo).docker
+        let docker = self.config.session_for(&repo).docker?;
+        (docker.mode != DockerMode::Never).then_some(docker)
     }
 }
 
-fn has_docker(set: &StatefulSet) -> bool {
+pub(super) fn has_docker(set: &StatefulSet) -> bool {
     set.annotations().contains_key(DOCKER)
 }
 

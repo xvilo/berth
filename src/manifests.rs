@@ -73,7 +73,7 @@ pub fn stateful_set(
             env.push(literal("BERTH_CLAUDE_SETTINGS", &settings));
         }
     }
-    if spec.docker().is_some() {
+    if spec.docker.is_some() {
         annotations.insert(DOCKER.to_owned(), "true".to_owned());
         use_docker(&mut pod, id);
     }
@@ -863,12 +863,10 @@ session:
         assert_eq!(secret.data.unwrap()["token"].0, b"ghs_x");
     }
 
-    fn build_with_docker(enabled: bool) -> (StatefulSet, StatefulSet) {
+    fn build_with_docker() -> (StatefulSet, StatefulSet) {
         let repo: Repo = "octo/harbor".parse().unwrap();
-        let docker = format!(
-            "  docker: {{ enabled: {enabled}, image: engine:1, storageSize: 10Gi, \
-             resources: {{ limits: {{ memory: 4Gi }} }} }}\n"
-        );
+        let docker = "  docker: { image: engine:1, storageSize: 10Gi, \
+                      resources: { limits: { memory: 4Gi } } }\n";
         let spec = Config::parse(&format!("{CONFIG}{docker}"))
             .unwrap()
             .session_for(&repo);
@@ -883,16 +881,8 @@ session:
     }
 
     #[test]
-    fn without_docker_a_session_is_what_it_was() {
-        let (mut set, _) = build_with_docker(false);
-        set.metadata.uid = None;
-        assert_eq!(set, build(None));
-        assert_eq!(pod(&set).affinity, None);
-    }
-
-    #[test]
     fn both_pods_have_the_same_volume_at_the_same_path() {
-        let (set, engine) = build_with_docker(true);
+        let (set, engine) = build_with_docker();
         for set in [&set, &engine] {
             let mounts = container(set).volume_mounts.unwrap();
             let home = mounts.iter().find(|mount| mount.name == "home").unwrap();
@@ -912,7 +902,7 @@ session:
 
     #[test]
     fn the_engine_runs_where_its_session_runs() {
-        let (set, engine) = build_with_docker(true);
+        let (set, engine) = build_with_docker();
         let labels = |set: &StatefulSet| {
             let labels = set.spec.template.metadata.clone().unwrap().labels;
             labels.unwrap()
@@ -933,7 +923,7 @@ session:
 
     #[test]
     fn the_engine_is_not_root_on_the_node() {
-        let (_, engine) = build_with_docker(true);
+        let (_, engine) = build_with_docker();
         let pod = pod(&engine);
         assert_eq!(pod.host_users, Some(false));
         assert_eq!(pod.automount_service_account_token, Some(false));
@@ -945,7 +935,7 @@ session:
 
     #[test]
     fn the_engine_sees_no_login_and_no_token() {
-        let (_, engine) = build_with_docker(true);
+        let (_, engine) = build_with_docker();
         let volumes = pod(&engine).volumes.unwrap();
         let names: Vec<_> = volumes.iter().map(|volume| volume.name.as_str()).collect();
         assert_eq!(names, ["home", "docker"]);
@@ -956,7 +946,7 @@ session:
 
     #[test]
     fn the_engine_goes_with_its_session_but_is_not_one() {
-        let (set, engine) = build_with_docker(true);
+        let (set, engine) = build_with_docker();
         let owner = engine.metadata.owner_references.unwrap().remove(0);
         assert_eq!(owner.uid, "uid-1");
         let labels = engine.metadata.labels.unwrap();

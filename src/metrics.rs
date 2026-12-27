@@ -36,7 +36,7 @@ const STATES: [&str; 6] = [
     "stopping",
     "unknown",
 ];
-const STARTS: [&str; 9] = [
+const STARTS: [&str; 11] = [
     "started",
     "existing",
     "invalid",
@@ -44,6 +44,8 @@ const STARTS: [&str; 9] = [
     "limit_reached",
     "still_stopping",
     "access_not_limited",
+    "docker_not_allowed",
+    "without_docker",
     "github",
     "error",
 ];
@@ -81,6 +83,8 @@ fn outcome(err: &Error) -> &'static str {
         Error::UnsavedWork { .. } => "unsaved_work",
         Error::Unchecked { .. } => "unchecked",
         Error::AccessNotLimited(_) => "access_not_limited",
+        Error::DockerNotAllowed(_) => "docker_not_allowed",
+        Error::WithoutDocker(_) => "without_docker",
         Error::GitHub(_) => "github",
         Error::Kube(_) => "error",
     }

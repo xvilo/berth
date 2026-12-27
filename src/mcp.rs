@@ -82,6 +82,12 @@ struct Start {
     /// in the repository; only berth's GitHub Apps can give that.
     #[serde(default)]
     access: Access,
+    /// Give the session a Docker engine of its own, for docker run, docker
+    /// build, compose and Testcontainers. Ask for it when the work needs
+    /// containers, such as a database for the tests: a session that runs
+    /// without can only get it by being stopped and started again.
+    #[serde(default)]
+    docker: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -128,10 +134,11 @@ impl Berth {
         repo: &str,
         branch: Option<&str>,
         access: Access,
+        docker: bool,
     ) -> Result<Session, Error> {
         let repo: Repo = repo.parse()?;
         let branch: Option<Branch> = branch.map(str::parse).transpose()?;
-        self.0.start(&repo, branch.as_ref(), access).await
+        self.0.start(&repo, branch.as_ref(), access, docker).await
     }
 }
 
@@ -150,9 +157,10 @@ impl Berth {
             repo,
             branch,
             access,
+            docker,
         }): Parameters<Start>,
     ) -> Result<Json<Session>, CallToolResult> {
-        let started = self.start(&repo, branch.as_deref(), access).await;
+        let started = self.start(&repo, branch.as_deref(), access, docker).await;
         started.map(Json).map_err(|err| {
             self.0.metrics().not_started(&err);
             self.refusal(&err)
@@ -414,6 +422,39 @@ session:
         let page = crate::metrics::render(&sessions);
         let failed = "berth_session_starts_total{outcome=\"github\"} 1";
         assert!(page.lines().any(|line| line == failed), "{page}");
+    }
+
+    #[tokio::test]
+    async fn docker_can_be_asked_for() {
+        let fake = Fake::default();
+        let config = format!(
+            "{CONFIG}  docker: {{ image: engine:1, storageSize: 20Gi }}\n\
+             rules: [{{ repos: [octo/quay], docker: never }}]"
+        );
+        let sessions = sessions_with(&fake, &config);
+        let router = routes(sessions.clone(), "secret");
+        let call = async |tool: &str, arguments| {
+            let params = json!({ "name": tool, "arguments": arguments });
+            let answer = send_to(router.clone(), Some("Bearer secret"), "tools/call", params);
+            answer.await.1["result"].clone()
+        };
+        let with = json!({ "repo": "octo/harbor", "docker": true });
+        let id = call("start_session", with).await["structuredContent"]["id"].clone();
+        let status = call("session_status", json!({ "id": id })).await;
+        assert_eq!(status["structuredContent"]["docker"]["state"], "starting");
+
+        call("start_session", json!({ "repo": "octo/pier" })).await;
+        for (repo, says) in [("octo/pier", "stop that"), ("octo/quay", "allow Docker")] {
+            let refused = call("start_session", json!({ "repo": repo, "docker": true })).await;
+            assert_eq!(refused["isError"], true);
+            let text = refused["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(says), "{text}");
+        }
+        let page = crate::metrics::render(&sessions);
+        for outcome in ["docker_not_allowed", "without_docker"] {
+            let line = format!("berth_session_starts_total{{outcome=\"{outcome}\"}} 1");
+            assert!(page.lines().any(|it| it == line), "{page}");
+        }
     }
 
     #[tokio::test]
