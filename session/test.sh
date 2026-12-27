@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs berth-session against a local git repository, with stand-ins for
-# claude, gh and docker. Needs bash, git, jq, socat.
+# claude, gh and docker. Needs bash, git, jq, socat, script.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(mktemp -d)
@@ -71,6 +71,35 @@ case "$1" in
         rm "$FAKE/crash"
         echo "Error: lost the connection"
         exit 1
+        ;;
+    --continue | --remote-control)
+        echo "a screen" $'\033[1mthat asks\033[0m'
+        [ ! -e "$FAKE/broken" ] || { cat "$FAKE/broken"; exit 1; }
+        [ -t 0 ] && [ -t 1 ] || exit 2
+        if [ "$1" = --continue ] && [ ! -e "$FAKE/conversation" ]; then
+            # With codes around it, as the real one, and as it leaves the terminal.
+            printf '\0337\033[r\0338\033[38;5;211m%s\033[39m\r\n\033[?25h\033(B\017\033[0m\0337\0338' \
+                "$(cat "$FAKE/nothing" 2>/dev/null || echo No conversation found to continue)"
+            exit 1
+        fi
+        while [ "$1" != --debug-file ]; do shift; done
+        said() { echo "2026-12-27T10:20:10.758Z [DEBUG] $1" >>/dev/fd/3; }
+        trap 'sleep 0.3; echo "signed off" >>"$FAKE/calls"; exit 0' TERM
+        said "a message with [bridge:repl] handleStateChange state=failed in it"
+        if [ -e "$FAKE/refusal" ]; then
+            cat "$FAKE/refusal" >>/dev/fd/3
+        else
+            touch "$FAKE/conversation"
+            mkdir -p "$HOME/.claude/projects/harbor" && touch "$HOME/.claude/projects/harbor/1.jsonl"
+            said "[remote-bridge] Created session cse_abc123"
+            said "[bridge:repl] handleStateChange state=ready detail=\"undefined\""
+            said "[bridge:repl] handleStateChange state=connected detail=\"undefined\""
+        fi
+        while [ ! -e "$FAKE/crash" ]; do
+            [ ! -e "$FAKE/more" ] || { cat "$FAKE/more" >>/dev/fd/3; rm "$FAKE/more"; }
+            sleep 0.1
+        done
+        rm "$FAKE/crash"
         ;;
 esac
 S
@@ -606,15 +635,18 @@ starts() { [ "$(grep -c remote-control "$dir/calls")" = "$1" ]; }
 check "a session that claude.ai refuses has failed" eventually state_is failed
 check "and is not ready" not session ready
 check "it says what claude.ai said" grep -q "elevated session requires a trusted device" <(message)
-check "and what to do" grep -q "exec -it .* -- berth-session login" <(message)
+check "and what to do" grep -q "remoteControl: single.*exec -it .* -- berth-session login" <(message)
 check "the log says so too" grep -q "berth: claude.ai refused" "$dir/log"
 check "it has no link, which wouldn't work" test "$(session status | jq .link)" = null
 check "Remote Control signs off, so the app doesn't show it" eventually grep -q "signed off" "$dir/calls"
 sleep 0.6
 check "it doesn't keep trying with the same login" starts 1
 session login
-check "signing in happens in the checkout, which is trusted" \
-    test "$(cat "$dir/login-cwd")" = "$(cd "$dir/home/src/harbor" && pwd -P)"
+check "signing in happens where Claude Code doesn't ask for trust" \
+    jq -e --arg d "$(cat "$dir/login-cwd")" --arg home "$(cd "$dir/home" && pwd -P)" --arg base "$dir/home" \
+    '.projects[$base + ($d | ltrimstr($home))].hasTrustDialogAccepted' "$dir/home/.claude.json"
+check "and not in the checkout, where a single session would go on with it" \
+    not test "$(cat "$dir/login-cwd")" = "$(cd "$dir/home/src/harbor" && pwd -P)"
 rm "$dir/refusal"
 echo " " >>"$dir/login/.credentials.json"
 check "it tries again after a new login" eventually state_is connected
@@ -656,6 +688,150 @@ sleep 0.5
 check "nor does a refusal once there is a session, which may be in use" state_is connected
 kill $session
 eventually ended $session
+
+single() { run BERTH_REMOTE_CONTROL=single "$@"; }
+begins() { [ "$(grep -c -- "--remote-control" "$dir/calls")" = "$1" ]; }
+at() { echo "2026-12-27T10:20:10.758Z [DEBUG] $1"; }
+no_device=$(at "[code-session] Session create failed 403: elevated session requires a trusted device"
+    at "[bridge:repl] handleStateChange state=failed detail=\"Session creation failed (server 403)\"")
+
+setup single
+login
+launch="exec" single BERTH_BRANCH=dev "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+check "a single session connects" eventually state_is connected
+check "and is ready" session ready
+check "with a link to itself" test "$(session status | jq -r .link)" = "https://claude.ai/code/session_abc123"
+check "it runs with a terminal, a title and the permission mode" \
+    grep -q -- "^claude --remote-control harbor (dev) .*--permission-mode default" "$dir/calls"
+check "nothing asks about the MCP servers of the repository" \
+    grep -q -- "--remote-control.*enableAllProjectMcpServers" "$dir/calls"
+check "it doesn't accept to skip permissions when that isn't set" \
+    not grep -q skipDangerousModePermissionPrompt "$dir/calls"
+check "the log has the link" logged "berth: connected: https://claude.ai/code/session_abc123" 1
+check "and not the screen" logged "a screen" 0
+check "nor that there was nothing to continue yet" logged "stopped before it connected" 0
+at "[bridge:repl] handleStateChange state=reconnecting" >"$dir/more"
+sleep 0.4
+check "it leaves a lost connection to Claude Code" state_is connected
+at "[bridge:repl] handleStateChange state=failed detail=\"gone\"" >"$dir/more"
+check "one that is lost for good shows" eventually state_is starting
+at "[bridge:repl] handleStateChange state=connected" >"$dir/more"
+check "but may still come back" eventually state_is connected
+check "without a new start" begins 2
+touch "$dir/crash"
+check "it starts again when it ends" eventually begins 3
+check "with the same conversation" grep -q -- "--continue --remote-control" <(tail -n 1 "$dir/calls")
+eventually state_is connected
+kill $session
+check "it stops when asked to" eventually ended $session
+check "and signs off" grep -q "signed off" "$dir/calls"
+
+setup single-broken
+login
+printf "\033[31merror: option '--permission-mode <mode>' argument 'x' is invalid.\033[0m\r\n" >"$dir/broken"
+launch="exec" single "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+check "a single session that ends when it starts says why in the log, in plain text" \
+    eventually grep -q "stopped before it connected.* error: option '--permission-mode <mode>' argument 'x' is invalid. *$" "$dir/log"
+check "without what it says when there is nothing to continue" logged "No conversation" 0
+rm "$dir/broken"
+check "it soon tries again" eventually state_is connected
+kill $session
+eventually ended $session
+
+setup single-killed
+login
+touch "$dir/conversation" "$dir/broken"
+mkdir -p "$dir/home/.claude/projects/harbor" && touch "$dir/home/.claude/projects/harbor/1.jsonl"
+launch="exec" single "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+check "a single session that was killed when it started tries again" eventually begins 3
+rm "$dir/broken"
+eventually state_is connected
+check "and never leaves its conversation for a new one" not grep -q "^claude --remote-control" "$dir/calls"
+kill $session
+eventually ended $session
+
+setup single-other
+login
+mkdir -p "$dir/home/.claude/projects/harbor" && touch "$dir/home/.claude/projects/harbor/1.jsonl"
+launch="exec" single "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+check "a transcript that can't be continued doesn't keep a single session from starting" eventually state_is connected
+kill $session
+eventually ended $session
+
+setup single-reworded
+login
+echo "Nothing here" >"$dir/nothing"
+launch="exec" single "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+check "nor does another way to say that there is nothing to continue" eventually state_is connected
+kill $session
+eventually ended $session
+
+setup single-stopped
+login
+: >"$dir/refusal"
+launch="exec" single "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+eventually grep -q "^claude --remote-control" "$dir/calls"
+sleep 0.3
+kill $session
+check "a single session stops while it starts" eventually ended $session
+check "which is no reason to log its screen" logged "stopped before it connected" 0
+
+setup single-lost
+login
+launch="exec" single BERTH_CONNECT_SECONDS=1 "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+eventually state_is connected
+at "[bridge:repl] handleStateChange state=failed detail=\"gone\"" >"$dir/more"
+check "one that stays lost is started again" eventually begins 3
+check "the log says why" grep -q "lost the connection: \"gone\"" "$dir/log"
+kill $session
+eventually ended $session
+
+setup single-refused
+login
+echo "$no_device" >"$dir/refusal"
+launch="exec" single BERTH_PERMISSION_MODE=bypassPermissions "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+check "a refused single session has not failed before it was refused" eventually grep -q -- "--remote-control" "$dir/calls"
+touch "$dir/conversation"
+check "a single session that claude.ai refuses has failed" eventually state_is failed
+check "it says what claude.ai said, and what to do" \
+    grep -q "elevated session requires a trusted device.*exec -it .* -- berth-session login" <(message)
+check "and not to do what is done already" not grep -q "remoteControl" <(message)
+check "skipping permissions was accepted by setting it" grep -q skipDangerousModePermissionPrompt "$dir/calls"
+rm "$dir/refusal"
+echo " " >>"$dir/login/.credentials.json"
+check "a single session tries again after a new login" eventually state_is connected
+kill $session
+eventually ended $session
+
+setup single-offline
+login
+{ at "[code-session] Session create request failed: no route"; at "[bridge:repl] handleStateChange state=failed detail=\"x\""; } >"$dir/refusal"
+launch="exec" single "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+check "a single session that can't reach claude.ai says so in the log" \
+    eventually grep -q "could not connect: Session create request failed: no route" "$dir/log"
+rm "$dir/refusal"
+check "and soon tries again" eventually state_is connected
+kill $session
+eventually ended $session
+
+setup single-asked
+login
+: >"$dir/refusal"
+launch="exec" single BERTH_CONNECT_SECONDS=1 "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+check "a single session that waits for an answer has failed" eventually state_is failed
+check "it says what is on the screen, in plain text" grep -q "within 1 seconds.*a screen that asks *$" <(message)
+kill $session
+check "a session that waits to try again stops when asked to" eventually ended $session
 
 setup guard
 engine_with() { echo "$1" >"$dir/map"; run BERTH_UID_MAP="$dir/map" BERTH_DOCKER_DIR="$dir/d" "$here/berth-engine" run; }

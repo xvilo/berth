@@ -9,4 +9,12 @@ case "$1" in
         echo "Code anywhere with the Claude mobile app or https://claude.ai/code?environment=env_e2e"
         exec sleep infinity
         ;;
+    --continue | --remote-control)
+        [ -t 0 ] || exit 1
+        [ "$1" = --remote-control ] || { echo "No conversation found to continue"; exit 1; }
+        at="2026-12-27T10:20:10.758Z [DEBUG]"
+        echo "$at [remote-bridge] Created session cse_e2e" >>/dev/fd/3
+        echo "$at [bridge:repl] handleStateChange state=connected" >>/dev/fd/3
+        exec sleep infinity
+        ;;
 esac

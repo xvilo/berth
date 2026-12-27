@@ -81,6 +81,8 @@ pub struct SessionSpec {
     #[serde(default = "default_permission_mode")]
     pub permission_mode: String,
     #[serde(default)]
+    pub remote_control: RemoteControl,
+    #[serde(default)]
     pub git_user_name: Option<String>,
     #[serde(default)]
     pub git_user_email: Option<String>,
@@ -127,6 +129,18 @@ pub enum HostKind {
     #[default]
     GitHub,
     GitLab,
+}
+
+/// How Claude Code connects to claude.ai.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteControl {
+    /// `claude remote-control`, where the app can start more sessions.
+    #[default]
+    Server,
+    /// `claude --remote-control`, which also works where claude.ai asks for a
+    /// trusted device.
+    Single,
 }
 
 /// Which sessions get a Docker engine.
@@ -260,6 +274,7 @@ struct Rule {
     repos: Vec<String>,
     image: Option<String>,
     permission_mode: Option<String>,
+    remote_control: Option<RemoteControl>,
     /// On whichever host the repository is.
     token_secret: Option<SecretKey>,
     /// Only for repositories on github.com.
@@ -361,6 +376,9 @@ impl Rule {
         }
         if let Some(mode) = &self.permission_mode {
             spec.permission_mode.clone_from(mode);
+        }
+        if let Some(way) = self.remote_control {
+            spec.remote_control = way;
         }
         let on_github = self.github_token_secret.as_ref();
         let on_github = on_github.filter(|_| repo.host() == GITHUB);
@@ -696,6 +714,14 @@ rules:
         assert_eq!(spec.env_from_secrets, ["shared", "acme-env"]);
         assert_eq!(spec.resources.limits.unwrap()["memory"].0, "16Gi");
         assert_eq!(spec.volume_size, "20Gi");
+    }
+
+    #[test]
+    fn a_rule_can_change_how_a_session_connects() {
+        let config = config("rules: [{ repos: ['x/*'], remoteControl: single }]");
+        let way = |name| config.session_for(&repo(name)).remote_control;
+        assert_eq!(way("x/y"), RemoteControl::Single);
+        assert_eq!(way("octo/harbor"), RemoteControl::Server);
     }
 
     #[test]
