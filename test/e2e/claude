@@ -2,6 +2,10 @@
 case "$1" in
     auth) [ -e "$CLAUDE_SECURESTORAGE_CONFIG_DIR/.credentials.json" ] ;;
     remote-control)
+        if [[ "$*" == *"--name refused "* ]]; then
+            while [ "$1" != --debug-file ]; do shift; done
+            echo "[DEBUG] [bridge] Session creation failed with status 403: elevated session requires a trusted device" >>"$2"
+        fi
         echo "Code anywhere with the Claude mobile app or https://claude.ai/code?environment=env_e2e"
         exec sleep infinity
         ;;

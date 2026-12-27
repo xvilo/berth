@@ -39,6 +39,7 @@ impl World {
     fn work_in_session(&self, unsaved: &[&str]) {
         self.kube.put_report(Report {
             state: State::Connected,
+            message: None,
             link: None,
             unsaved: unsaved.iter().map(ToString::to_string).collect(),
         });
