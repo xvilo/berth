@@ -6,7 +6,7 @@ use kube::ResourceExt;
 
 use super::{Error, Sessions, State, describe, ours, pod_name};
 
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What the statistics need to know about a session. Times are in seconds
 /// since 1970.
@@ -51,7 +51,7 @@ impl Sessions {
     }
 }
 
-fn is_running(pod: &Pod) -> bool {
+pub(super) fn is_running(pod: &Pod) -> bool {
     pod.status
         .iter()
         .flat_map(|status| status.container_statuses.iter().flatten())

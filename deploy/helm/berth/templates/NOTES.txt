@@ -9,6 +9,9 @@ Add it to the Claude Code that should start sessions:
 The first session waits for a Claude login. Sign in once, for all sessions:
 
   kubectl -n {{ .Release.Namespace }} exec -it <session>-0 -- claude auth login
+
+If your organization requires trusted devices for Remote Control, use this
+instead of "claude auth login": berth-session login
 {{- if not .Values.allowedRepos }}
 
 allowedRepos is empty, so no session can be started yet.

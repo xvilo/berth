@@ -60,6 +60,7 @@ fn pulling() -> Value {
 fn says(state: State) -> Report {
     Report {
         state,
+        message: None,
         link: Some("https://claude.ai/code/secret-link".to_owned()),
         unsaved: Vec::new(),
     }

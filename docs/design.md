@@ -24,7 +24,7 @@ phone ─ claude.ai ─ your Claude Code
 |---|---|
 | `start_session(repo, branch?, access=write, docker=false)` | Checks the allowlist and session limit, creates the session, returns at once. An existing session for that repo + branch is returned instead of duplicated, with the access it already has. `read` needs a GitHub App. `docker` adds an engine, if the settings allow it |
 | `list_sessions()` | Repo, branch, state, age |
-| `session_status(id)` | `starting`, `waiting_for_login`, `connected` or `failed`, with link and last log lines |
+| `session_status(id)` | `starting`, `waiting_for_login`, `connected` or `failed`, with link and last log lines, and why when it failed |
 | `stop_session(id, discard_work=false)` | Removes pod and volume. Refuses when there is uncommitted or unpushed work, or when that can't be checked, unless `discard_work` is true |
 
 **Why a StatefulSet per session:** at most one pod, restarted after a reboot, and `persistentVolumeClaimRetentionPolicy.whenDeleted: Delete` removes the volume with it. All state is in labels and annotations, so berth needs no database.
@@ -37,6 +37,22 @@ phone ─ claude.ai ─ your Claude Code
 5. Get the skills from `BERTH_SKILLS`, if there are any
 6. Wait until the shared login is valid
 7. Loop `claude remote-control --name <repo> --spawn worktree --permission-mode <mode>`; the pod is ready once it reports connected
+
+**When claude.ai refuses a session,** Claude Code shows its link and looks connected.
+Only its debug log has the 403, so `berth-session` reads that:
+
+- It goes to a file descriptor, not a file. Claude Code gives each session a log
+  next to its own, which can't be made next to `/dev/fd/3`, and a copy of what is
+  said in `~/.claude/child-logs`, which can't be made when that is a file. Both
+  would grow for as long as a session runs.
+- Remote Control is stopped, or the app would show a session that can't be used.
+  It starts again when the shared login changes, and otherwise every five minutes.
+- Only a 403 counts, and only before the first session is there. After other errors
+  Claude Code goes on by itself, and later somebody may be at work.
+
+Seen with Claude Code 2.1.358, against a stand-in for claude.ai that answers as
+the real one did. None of it is documented, and if it changes, such a session
+looks connected again, as before.
 
 **Config** (Helm values → config file): allowed repos (globs, empty = none), max sessions (5), image, volume size, resources, permission mode (`default`). Docker on request. Per-repo rules can override image, Docker, env, `envFrom` secrets, resources and token secret. The last one matters because a fine-grained token covers one owner, so `acme-labs` needs its own.
 

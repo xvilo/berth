@@ -3,7 +3,7 @@ use std::convert::Infallible;
 use std::sync::{self, Arc};
 use std::time::Duration;
 
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, join_all};
 use k8s_openapi::api::apps::v1::StatefulSet;
 use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod, Secret};
 use kube::api::{Api, AttachParams, DeleteParams, ListParams, LogParams, PostParams};
@@ -87,6 +87,9 @@ pub struct Status {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Report {
     pub state: State,
+    /// Why it failed. Sessions of an older berth don't send it.
+    #[serde(default)]
+    pub message: Option<String>,
     pub link: Option<String>,
     pub unsaved: Vec<String>,
 }
@@ -215,24 +218,11 @@ impl Sessions {
         let mut spec = self.config.session_for(repo);
         let mode = spec.docker_mode();
         let id = session_id(repo, branch);
-        let _changing = self.changing.lock().await;
+        let changing = self.changing.lock().await;
 
         if let Some(set) = self.sets().get_opt(&id).await? {
-            let pod = self.pods().get_opt(&pod_name(&id)).await?;
-            let session = describe(&set, pod.as_ref());
-            return if session.state == State::Stopping {
-                Err(Error::StillStopping(id))
-            } else if access == Access::Read && session.access.is_none() {
-                Err(Error::AccessNotLimited(repo.clone()))
-            } else if docker && !engines::has_docker(&set) {
-                Err(match mode {
-                    DockerMode::Never => Error::DockerNotAllowed(repo.clone()),
-                    _ => Error::WithoutDocker(id),
-                })
-            } else {
-                self.metrics.found_existing();
-                Ok(session)
-            };
+            drop(changing);
+            return Box::pin(self.existing(&set, repo, access, docker, mode)).await;
         }
         if docker && mode == DockerMode::Never {
             return Err(Error::DockerNotAllowed(repo.clone()));
@@ -272,6 +262,35 @@ impl Sessions {
         }
         tracing::info!(%id, %repo, "session started");
         Ok(describe(&set, None))
+    }
+
+    /// The session there already is, if it is what was asked for.
+    async fn existing(
+        &self,
+        set: &StatefulSet,
+        repo: &Repo,
+        access: Access,
+        docker: bool,
+        mode: DockerMode,
+    ) -> Result<Session, Error> {
+        let id = set.name_any();
+        let pod = self.pods().get_opt(&pod_name(&id)).await?;
+        let mut session = describe(set, pod.as_ref());
+        if session.state == State::Stopping {
+            return Err(Error::StillStopping(id));
+        }
+        if access == Access::Read && session.access.is_none() {
+            return Err(Error::AccessNotLimited(repo.clone()));
+        }
+        if docker && !engines::has_docker(set) {
+            return Err(match mode {
+                DockerMode::Never => Error::DockerNotAllowed(repo.clone()),
+                _ => Error::WithoutDocker(id),
+            });
+        }
+        self.metrics.found_existing();
+        self.ask_if_starting(&mut session, pod.as_ref()).await;
+        Ok(session)
     }
 
     async fn create_with_token(
@@ -405,13 +424,28 @@ impl Sessions {
     pub async fn list(&self) -> Result<Vec<Session>, Error> {
         let sets = self.sets().list(&ours()).await?;
         let pods = self.pods().list(&ours()).await?;
-        Ok(sets
-            .iter()
-            .map(|set| {
-                let name = pod_name(&set.name_any());
-                describe(set, pods.iter().find(|pod| pod.name_any() == name))
-            })
-            .collect())
+        let sessions = sets.iter().map(async |set| {
+            let name = pod_name(&set.name_any());
+            let pod = pods.iter().find(|pod| pod.name_any() == name);
+            let mut session = describe(set, pod);
+            self.ask_if_starting(&mut session, pod).await;
+            session
+        });
+        Ok(join_all(sessions).await)
+    }
+
+    /// Kubernetes only knows that a session isn't ready. Whether it failed or
+    /// waits for a login, only its pod can tell.
+    async fn ask_if_starting(&self, session: &mut Session, pod: Option<&Pod>) {
+        if session.state != State::Starting || !pod.is_some_and(observe::is_running) {
+            return;
+        }
+        let name = pod_name(&session.id);
+        let report = tokio::time::timeout(observe::ANSWER_TIMEOUT, self.inside.report(&name));
+        if let Ok(Ok(report)) = report.await {
+            session.state = report.state;
+            session.message = report.message;
+        }
     }
 
     pub async fn status(&self, id: &str) -> Result<Status, Error> {
@@ -425,6 +459,7 @@ impl Sessions {
             if let Ok(report) = self.inside.report(&name).await {
                 if matches!(session.state, State::Starting | State::Connected) {
                     session.state = report.state;
+                    session.message = report.message.or(session.message);
                 }
                 session.link = report.link;
                 unsaved_work = report.unsaved;

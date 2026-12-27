@@ -90,6 +90,21 @@ kubectl -n berth exec -it <session>-0 -- claude auth login
 All sessions use that login. When it expires after some weeks, do it again in
 any session's pod.
 
+**Trusted devices.** An organization, or your own account, can
+[require trusted devices](https://code.claude.com/docs/en/remote-control#trusted-devices)
+for Remote Control. `claude auth login` doesn't make a pod one, and claude.ai then
+refuses its sessions. Such a session is `failed`, and its message in
+`session_status` and `list_sessions` says so. Sign in with this instead:
+
+```sh
+kubectl -n berth exec -it <session>-0 -- berth-session login
+```
+
+It opens Claude Code's own `/login`; leave with `/exit` afterwards. The session
+tries again within seconds. Claude Code's documentation also asks for a sign-in of
+at most 18 hours old in this case, so a session that starts later can be refused
+until you sign in again.
+
 ### A GitHub App instead of a token
 
 With a GitHub App, berth makes a token for each session that only works for

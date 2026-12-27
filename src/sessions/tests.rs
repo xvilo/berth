@@ -52,6 +52,7 @@ fn waiting(reason: &str) -> Value {
 fn report(unsaved: &[&str]) -> Report {
     Report {
         state: State::Connected,
+        message: None,
         link: Some("https://claude.ai/code/x".to_owned()),
         unsaved: unsaved.iter().map(ToString::to_string).collect(),
     }
@@ -225,6 +226,41 @@ async fn status_adds_what_the_pod_reports() {
     );
     assert_eq!(status.unsaved_work, ["2 files"]);
     assert_eq!(status.log, ["one", "two"]);
+}
+
+#[tokio::test]
+async fn every_tool_says_why_a_session_failed() {
+    let fake = Fake::default();
+    let sessions = sessions(&fake);
+    let harbor = repo("octo/harbor");
+    let start = || sessions.start(&harbor, None, Access::Write, false);
+    let id = start().await.unwrap().id;
+    let running = json!({ "phase": "Running", "containerStatuses": [running(false)] });
+    fake.put_pod(&id, &running);
+    let message = Some("claude.ai refused".to_owned());
+    fake.put_report(Report {
+        state: State::Failed,
+        message: message.clone(),
+        link: None,
+        ..report(&[])
+    });
+    for session in [
+        sessions.status(&id).await.unwrap().session,
+        sessions.list().await.unwrap().remove(0),
+        start().await.unwrap(),
+    ] {
+        assert_eq!(
+            (session.state, session.message),
+            (State::Failed, message.clone())
+        );
+    }
+}
+
+#[test]
+fn a_report_of_an_older_session_has_no_message() {
+    let older = r#"{ "state": "connected", "link": null, "unsaved": [] }"#;
+    let report: Report = serde_json::from_str(older).unwrap();
+    assert_eq!(report.message, None);
 }
 
 #[tokio::test]

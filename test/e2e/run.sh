@@ -168,6 +168,14 @@ eventually state_is connected
 stops "{\"id\":\"$id\"}" || fail "refused a clean session"
 eventually gone statefulset "$id"
 
+step "a session that claude.ai refuses says why"
+eventually gone pvc "home-$id-0"
+id=$(call start_session '{"repo":"me/refused"}' | jq -r .structuredContent.id)
+eventually state_is failed
+call list_sessions '{}' | jq -r ".structuredContent.sessions[0].message" | grep -q "trusted device.*berth-session login" || fail "no message"
+stops "{\"id\":\"$id\"}" || fail "didn't stop"
+eventually gone statefulset "$id"
+
 step "a session without Docker has no engine"
 [ -z "$(k get statefulsets -l app.kubernetes.io/name=berth-docker -o name)" ] || fail "there is an engine"
 eventually gone pvc "home-$id-0"
@@ -234,10 +242,10 @@ eventually gone pvc "home-$id-0"
 step "the statistics say what happened"
 eventually metric_is 'berth_sessions{state="connected"}' 0
 metric_is 'berth_session_starts_total{outcome="not_allowed"}' 1 || fail "missed the refused start"
-metric_is 'berth_session_starts_total{outcome="started"}' 3 || fail "missed a start"
+metric_is 'berth_session_starts_total{outcome="started"}' 4 || fail "missed a start"
 metric_is 'berth_session_stops_total{outcome="unsaved_work"}' 1 || fail "missed the refused stop"
 metric_is 'berth_session_stops_total{outcome="discarded"}' 2 || fail "missed the forced stop"
-metric_is 'berth_session_stops_total{outcome="stopped"}' 1 || fail "missed the clean stop"
+metric_is 'berth_session_stops_total{outcome="stopped"}' 2 || fail "missed the clean stop"
 eventually gone pvc "home-$id-0"
 
 git_token() { in_pod "printf 'protocol=https\nhost=${1:-github.com}\n\n' | GIT_TERMINAL_PROMPT=0 git credential fill 2>/dev/null | sed -n s/^password=//p"; }

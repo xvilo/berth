@@ -49,8 +49,13 @@ case "$1" in
     auth) [ -e "$CLAUDE_SECURESTORAGE_CONFIG_DIR/.credentials.json" ] ;;
     doctor) cat "$FAKE/doctor" 2>/dev/null ;;
     plugin) [ "$3" != bad ] || { echo Installing; echo "✘ no such plugin"; exit 1; } ;;
+    /login) pwd -P >"$FAKE/login-cwd" ;;
     remote-control)
         pwd -P >"$FAKE/cwd"
+        while [ $# -gt 0 ] && [ "$1" != --debug-file ]; do shift; done
+        echo "2026-12-27T10:20:10.758Z [DEBUG] [bridge:api] something else" >>"$2"
+        [ ! -e "$FAKE/refusal" ] || cat "$FAKE/refusal" >>"$2"
+        (: >"$2-session_1") 2>/dev/null && touch "$FAKE/session-log"
         trap 'sleep 0.3; echo "Environment preserved."; echo "signed off" >>"$FAKE/calls"; exit 0' TERM
         # The way the real one draws its status, once a second.
         up=""
@@ -75,7 +80,7 @@ S
 run() {
     ${launch:-} env -i PATH="$dir/home/.local/bin:$dir/bin:$here:$clean_path" HOME="$dir/home" FAKE="$dir" GH_TOKEN=t \
         CLAUDE_SECURESTORAGE_CONFIG_DIR="$dir/login" BERTH_RUN_DIR="$dir/run" \
-        BERTH_CLONE_URL="$dir/origin.git" BERTH_REPO=octo/harbor BERTH_RETRY_SECONDS=0.2 \
+        BERTH_CLONE_URL="$dir/origin.git" BERTH_REPO=octo/harbor BERTH_RETRY_SECONDS=0.2 BERTH_REFUSED_RETRY_SECONDS="${refused_retry:-300}" \
         BERTH_PERMISSION_MODE=default BERTH_GIT_USER_NAME=Ada BERTH_GIT_USER_EMAIL=ada@example.test \
         "$@"
 }
@@ -154,6 +159,10 @@ check "sees commits on a detached worktree" unsaved_has "unpushed"
 git -C "$repo" worktree remove --force "$repo/.claude/worktrees/wt"
 echo x >"$repo/new" && git -C "$repo" -c user.name=t -c user.email=t@example.test stash -q
 check "sees a stash" unsaved_has "stash"
+
+check "leaves no debug logs of sessions" not test -e "$dir/session-log"
+check "nor copies of what is said in them" test -f "$dir/home/.claude/child-logs"
+check "has no message when all is well" test "$(session status | jq .message)" = null
 
 touch "$dir/crash"
 check "restarts remote control when it exits" eventually bash -c "[ \$(grep -c remote-control '$dir/calls') -ge 2 ]"
@@ -585,6 +594,66 @@ check "a session with Docker stops when asked to" eventually ended $session
 check "and lets Remote Control sign off" grep -q "signed off" "$dir/calls"
 check "and its ports stop too" eventually not listens $port
 kill $service
+
+setup refused
+login
+echo "2026-12-27T10:20:10.759Z [DEBUG] [bridge] Session creation failed with status 403: elevated session requires a trusted device" >"$dir/refusal"
+launch="exec" session run >"$dir/log" 2>&1 &
+session=$!
+message() { session status | jq -r .message; }
+starts() { [ "$(grep -c remote-control "$dir/calls")" = "$1" ]; }
+check "a session that claude.ai refuses has failed" eventually state_is failed
+check "and is not ready" not session ready
+check "it says what claude.ai said" grep -q "elevated session requires a trusted device" <(message)
+check "and what to do" grep -q "exec -it .* -- berth-session login" <(message)
+check "the log says so too" grep -q "berth: claude.ai refused" "$dir/log"
+check "it has no link, which wouldn't work" test "$(session status | jq .link)" = null
+check "Remote Control signs off, so the app doesn't show it" eventually grep -q "signed off" "$dir/calls"
+sleep 0.6
+check "it doesn't keep trying with the same login" starts 1
+session login
+check "signing in happens in the checkout, which is trusted" \
+    test "$(cat "$dir/login-cwd")" = "$(cd "$dir/home/src/harbor" && pwd -P)"
+rm "$dir/refusal"
+echo " " >>"$dir/login/.credentials.json"
+check "it tries again after a new login" eventually state_is connected
+check "and has nothing left to say" test "$(message)" = null
+kill $session
+check "and stops when asked to" eventually ended $session
+
+setup refused-again
+login
+echo "2026-12-27T10:20:10.759Z [DEBUG] [bridge] Session creation failed with status 403: elevated session requires a trusted device" >"$dir/refusal"
+refused_retry=1 launch="exec" session run >"$dir/log" 2>&1 &
+session=$!
+eventually state_is failed
+rm "$dir/refusal"
+check "it also tries again after a while" eventually state_is connected
+kill $session
+eventually ended $session
+
+setup hiccup
+login
+echo "2026-12-27T10:20:10.759Z [DEBUG] [bridge] Session creation failed with status 500: oops" >"$dir/refusal"
+launch="exec" session run >"$dir/log" 2>&1 &
+session=$!
+eventually state_is connected
+sleep 0.5
+check "another error doesn't take a session down that Claude Code keeps up" state_is connected
+kill $session
+eventually ended $session
+
+setup late
+login
+printf '[DEBUG] %s\n' "[bridge:init] Created initial session session_1" \
+    "[bridge] Session creation failed with status 403: no" >"$dir/refusal"
+launch="exec" session run >"$dir/log" 2>&1 &
+session=$!
+eventually state_is connected
+sleep 0.5
+check "nor does a refusal once there is a session, which may be in use" state_is connected
+kill $session
+eventually ended $session
 
 setup guard
 engine_with() { echo "$1" >"$dir/map"; run BERTH_UID_MAP="$dir/map" BERTH_DOCKER_DIR="$dir/d" "$here/berth-engine" run; }
