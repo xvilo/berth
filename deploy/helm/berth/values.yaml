@@ -102,11 +102,13 @@ session:
     #   ---
     #   List what changed since the last tag, one line each.
 
-  # A Docker engine for each session, in a pod of its own next to it. Has to be
-  # turned on here, or for some repositories with "docker: true" in a rule. The
-  # README says what the cluster needs.
+  # A Docker engine for a session, in a pod of its own next to it. The README
+  # says what the cluster needs.
   docker:
-    enabled: false
+    # Who gets one: onRequest is sessions started with "docker", always is all of
+    # them, and never is none, also when asked. A rule can change it for some
+    # repositories.
+    mode: onRequest
     image:
       repository: ghcr.io/xvilo/berth-docker
       tag: "" # the chart's appVersion
@@ -127,7 +129,7 @@ rules: []
 # - repos: [my-org/*]
 #   image: ghcr.io/my-org/session:1
 #   permissionMode: auto
-#   docker: true
+#   docker: always # or onRequest, or never
 #   tokenSecret: { name: my-org-github, key: token }
 #   env: { APP_ENV: dev }
 #   envFromSecrets: [my-org-env]

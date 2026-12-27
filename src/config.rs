@@ -22,7 +22,7 @@ pub enum ConfigError {
     GitHosts(String),
     #[error("{0} is on {1}, which gitHosts doesn't have")]
     UnknownHost(String, String),
-    #[error("a rule turns docker on, but session.docker doesn't say which image to use")]
+    #[error("a rule allows docker, but session.docker doesn't say which image to use")]
     NoDocker,
     #[error("skills: {0}")]
     Skills(String),
@@ -102,10 +102,10 @@ pub struct SessionSpec {
 }
 
 impl SessionSpec {
-    /// Set when the session gets a Docker engine.
     #[must_use]
-    pub fn docker(&self) -> Option<&Docker> {
-        self.docker.as_ref().filter(|docker| docker.enabled)
+    pub fn docker_mode(&self) -> DockerMode {
+        let docker = self.docker.as_ref();
+        docker.map_or(DockerMode::Never, |docker| docker.mode)
     }
 }
 
@@ -129,11 +129,22 @@ pub enum HostKind {
     GitLab,
 }
 
+/// Which sessions get a Docker engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DockerMode {
+    Never,
+    /// Those that are started with one.
+    #[default]
+    OnRequest,
+    Always,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Docker {
     #[serde(default)]
-    pub enabled: bool,
+    pub mode: DockerMode,
     pub image: String,
     #[serde(default)]
     pub image_pull_policy: Option<String>,
@@ -258,7 +269,7 @@ struct Rule {
     #[serde(default)]
     env_from_secrets: Vec<String>,
     resources: Option<ResourceRequirements>,
-    docker: Option<bool>,
+    docker: Option<DockerMode>,
     #[serde(default)]
     skills: Skills,
     #[serde(default)]
@@ -282,7 +293,8 @@ impl Config {
             .map(|rule| {
                 check_env(rule.env.keys())?;
                 check_skills(&rule.skills, &git_hosts)?;
-                if rule.docker == Some(true) && file.session.docker.is_none() {
+                let allows = rule.docker.is_some_and(|mode| mode != DockerMode::Never);
+                if allows && file.session.docker.is_none() {
                     return Err(ConfigError::NoDocker);
                 }
                 Ok((Patterns::new(&rule.repos, &git_hosts)?, rule))
@@ -358,8 +370,8 @@ impl Rule {
         if let Some(resources) = &self.resources {
             spec.resources = resources.clone();
         }
-        if let (Some(enabled), Some(docker)) = (self.docker, &mut spec.docker) {
-            docker.enabled = enabled;
+        if let (Some(mode), Some(docker)) = (self.docker, &mut spec.docker) {
+            docker.mode = mode;
         }
         spec.env.extend(self.env.clone());
         spec.env_from_secrets.extend(self.env_from_secrets.clone());
@@ -955,19 +967,20 @@ rules: [{{ repos: ['{pattern}'], image: matched }}]"
     }
 
     #[test]
-    fn docker_is_off_unless_the_session_or_a_rule_turns_it_on() {
-        let docker = |enabled, rules| {
-            let docker = format!("  docker: {{ {enabled}image: engine:1, storageSize: 20Gi }}\n");
+    fn a_rule_changes_who_gets_docker() {
+        use DockerMode::{Always, Never, OnRequest};
+        let modes = |mode, rules| {
+            let docker = format!("  docker: {{ {mode}image: engine:1, storageSize: 20Gi }}\n");
             let config = config(&format!("{docker}{rules}"));
-            ["octo/a", "octo/b"].map(|name| config.session_for(&repo(name)).docker().is_some())
+            ["octo/a", "octo/b"].map(|name| config.session_for(&repo(name)).docker_mode())
         };
-        assert!(config("").session.docker().is_none());
-        assert_eq!(docker("", ""), [false, false]);
-        assert_eq!(docker("enabled: true, ", ""), [true, true]);
-        let on = "rules: [{ repos: [octo/a], docker: true }]";
-        assert_eq!(docker("", on), [true, false]);
-        let off = "rules: [{ repos: [octo/a], docker: false }]";
-        assert_eq!(docker("enabled: true, ", off), [false, true]);
+        assert_eq!(config("").session.docker_mode(), Never);
+        assert_eq!(modes("", ""), [OnRequest, OnRequest]);
+        assert_eq!(modes("mode: always, ", ""), [Always, Always]);
+        let never = "rules: [{ repos: [octo/a], docker: never }]";
+        assert_eq!(modes("", never), [Never, OnRequest]);
+        let on_request = "rules: [{ repos: [octo/a], docker: onRequest }]";
+        assert_eq!(modes("mode: never, ", on_request), [OnRequest, Never]);
     }
 
     #[test]
@@ -1121,6 +1134,8 @@ rules:
             "rules: [{ repos: ['x/['] }]",
             "rules: [{ repos: ['x/*'], env: { GH_TOKEN: x } }]",
             "rules: [{ repos: ['x/*'], env: { BERTH_REPO: x } }]",
+            "rules: [{ repos: ['x/*'], docker: always }]",
+            "rules: [{ repos: ['x/*'], docker: onRequest }]",
             "rules: [{ repos: ['x/*'], docker: true }]",
         ] {
             assert!(

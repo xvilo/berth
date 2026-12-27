@@ -5,7 +5,7 @@ session:
   github:
     existingSecret: github
   docker:
-    enabled: true
+    mode: always
 rules:
   - repos: [my-user/plain]
-    docker: false
+    docker: never

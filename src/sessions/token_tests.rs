@@ -29,7 +29,7 @@ impl World {
 
     async fn start(&self, repo: &str, access: Access) -> Result<Session, Error> {
         let repo = repo.parse().unwrap();
-        self.sessions.start(&repo, None, access).await
+        self.sessions.start(&repo, None, access, false).await
     }
 
     fn restart_berth(&mut self) {
@@ -295,7 +295,10 @@ async fn each_host_has_its_own_app() {
     let mut ids = Vec::new();
     for name in ["octo/a", "git.test/octo/a"] {
         let repo = name.parse().unwrap();
-        let session = sessions.start(&repo, None, Access::Write).await.unwrap();
+        let session = sessions
+            .start(&repo, None, Access::Write, false)
+            .await
+            .unwrap();
         assert_eq!(session.repo, name);
         ids.push(session.id);
     }
@@ -322,7 +325,7 @@ async fn a_host_without_an_app_uses_its_fixed_token() {
     let start = |name: &str, access| {
         let repo: Repo = name.parse().unwrap();
         let sessions = &sessions;
-        async move { sessions.start(&repo, None, access).await }
+        async move { sessions.start(&repo, None, access, false).await }
     };
     let session = start("gitlab.com/a/b/c", Access::Write).await.unwrap();
     assert_eq!(

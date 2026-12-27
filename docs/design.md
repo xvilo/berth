@@ -22,7 +22,7 @@ phone ─ claude.ai ─ your Claude Code
 
 | Tool | Behaviour |
 |---|---|
-| `start_session(repo, branch?, access=write)` | Checks the allowlist and session limit, creates the session, returns at once. An existing session for that repo + branch is returned instead of duplicated, with the access it already has. `read` needs a GitHub App |
+| `start_session(repo, branch?, access=write, docker=false)` | Checks the allowlist and session limit, creates the session, returns at once. An existing session for that repo + branch is returned instead of duplicated, with the access it already has. `read` needs a GitHub App. `docker` adds an engine, if the settings allow it |
 | `list_sessions()` | Repo, branch, state, age |
 | `session_status(id)` | `starting`, `waiting_for_login`, `connected` or `failed`, with link and last log lines |
 | `stop_session(id, discard_work=false)` | Removes pod and volume. Refuses when there is uncommitted or unpushed work, or when that can't be checked, unless `discard_work` is true |
@@ -38,7 +38,7 @@ phone ─ claude.ai ─ your Claude Code
 6. Wait until the shared login is valid
 7. Loop `claude remote-control --name <repo> --spawn worktree --permission-mode <mode>`; the pod is ready once it reports connected
 
-**Config** (Helm values → config file): allowed repos (globs, empty = none), max sessions (5), image, volume size, resources, permission mode (`default`). Per-repo rules can override image, env, `envFrom` secrets, resources and token secret. The last one matters because a fine-grained token covers one owner, so `acme-labs` needs its own.
+**Config** (Helm values → config file): allowed repos (globs, empty = none), max sessions (5), image, volume size, resources, permission mode (`default`). Docker on request. Per-repo rules can override image, Docker, env, `envFrom` secrets, resources and token secret. The last one matters because a fine-grained token covers one owner, so `acme-labs` needs its own.
 
 ## Git hosts
 
@@ -132,7 +132,7 @@ settings.
 
 ## Docker
 
-With `docker` on, a session gets a second StatefulSet with a Docker engine, owned
+With `docker`, a session gets a second StatefulSet with a Docker engine, owned
 by the session's own, so it goes when the session goes.
 
 ```
@@ -141,6 +141,13 @@ session pod ── /home/agent: one volume, on one node ── engine pod
   localhost:5432 ── .berth/docker/port-5432.sock ───── published port
 ```
 
+- **The one who starts a session asks, the settings allow.** Only they know what the
+  work needs, and a list of repositories in the settings has to be kept up. So
+  `mode` is `onRequest` unless set to `always` or `never`, and a rule can change it.
+- **No Docker for a session that runs.** It would need other environment variables
+  in its pod, so a restart, and berth has no right to change a StatefulSet. When
+  Docker is asked and the session has none, that is an error: returning the session
+  as it is would look as if it had Docker.
 - **Not containers in the session's pod.** Kubernetes can only add ephemeral
   ones, which can't be removed, limited or given part of a volume.
 - **Not a pod per container.** Build, compose and Testcontainers want Docker's
@@ -174,7 +181,7 @@ both ways and a new engine pod.
 
 ## Security
 
-- The main agent holds only the berth token, with no Kubernetes rights. It chooses repo and branch, never pod specs
+- The main agent holds only the berth token, with no Kubernetes rights. It chooses repo and branch, and whether there is a Docker engine if the settings allow one, never pod specs
 - berth gets a Role in its own namespace: StatefulSets, pods, logs, exec (for the unpushed-work check). No right to read Secrets, though it can start pods that mount them. With a GitHub App it can also create and overwrite them, and holds the App's key
 - Docker engine pods: root in their own user namespace only, no service account token, the same NetworkPolicy. They have `NET_ADMIN` in their own network, which Docker needs, so that policy only holds with a network plugin that doesn't let a pod use another address
 - Session pods: non-root, no service account token, and a NetworkPolicy allowing DNS and internet but no LAN or cluster addresses, with a configurable exception list

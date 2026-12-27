@@ -8,7 +8,6 @@ const REFUSAL: &str = "berth: this pod has no user namespace of its own";
 
 const RULES: &str = "
   docker: { image: engine:1, storageSize: 20Gi }
-rules: [{ repos: [octo/harbor, octo/ship], docker: true }]
 ";
 
 fn sessions(fake: &Fake) -> Sessions {
@@ -30,10 +29,14 @@ session:
     Sessions::new(config, fake.client(), "berth", Arc::new(fake.clone())).unwrap()
 }
 
-async fn start(sessions: &Sessions, repo: &str) -> String {
+async fn try_start(sessions: &Sessions, repo: &str, docker: bool) -> Result<Session, Error> {
     let repo = repo.parse().unwrap();
-    let session = sessions.start(&repo, None, Access::Write).await;
-    session.unwrap().id
+    sessions.start(&repo, None, Access::Write, docker).await
+}
+
+/// Starts a session with Docker.
+async fn start(sessions: &Sessions, repo: &str) -> String {
+    try_start(sessions, repo, true).await.unwrap().id
 }
 
 fn ready() -> Value {
@@ -54,7 +57,7 @@ fn waiting(reason: &str) -> Value {
 async fn only_a_session_with_docker_gets_an_engine() {
     let fake = Fake::default();
     let sessions = sessions(&fake);
-    let without = start(&sessions, "octo/plain").await;
+    let without = try_start(&sessions, "octo/plain", false).await.unwrap().id;
     assert_eq!(fake.count(), 1);
     assert_eq!(sessions.status(&without).await.unwrap().docker, None);
     sessions.check_engines().await.unwrap();
@@ -64,6 +67,52 @@ async fn only_a_session_with_docker_gets_an_engine() {
     let engine = fake.set(&engine_name(&with)).unwrap();
     let owner = &engine["metadata"]["ownerReferences"][0];
     assert_eq!(owner["uid"], format!("uid-of-{with}"));
+}
+
+#[tokio::test]
+async fn the_settings_go_before_what_is_asked() {
+    let always = RULES.replace("{ image", "{ mode: always, image");
+    let never = RULES.replace("{ image", "{ mode: never, image");
+    // What there is with and without asking for Docker: sets, or a refusal.
+    for (settings, asked, not_asked) in [
+        (RULES, Some(2), 1),
+        (&always, Some(2), 2),
+        (&never, None, 1),
+        ("", None, 1),
+    ] {
+        let fake = Fake::default();
+        let started = try_start(&sessions_with(&fake, settings), "octo/harbor", true).await;
+        if let Some(sets) = asked {
+            assert_eq!(fake.count(), sets, "{settings}");
+        } else {
+            assert!(matches!(started, Err(Error::DockerNotAllowed(_))));
+            assert_eq!(fake.count(), 0);
+        }
+        let fake = Fake::default();
+        let started = try_start(&sessions_with(&fake, settings), "octo/harbor", false).await;
+        started.unwrap();
+        assert_eq!(fake.count(), not_asked, "{settings}");
+    }
+}
+
+#[tokio::test]
+async fn a_running_session_is_not_returned_without_the_docker_that_was_asked() {
+    let fake = Fake::default();
+    let sessions = sessions(&fake);
+    let without = try_start(&sessions, "octo/plain", false).await.unwrap().id;
+    let refused = try_start(&sessions, "octo/plain", true).await;
+    assert!(matches!(refused, Err(Error::WithoutDocker(id)) if id == without));
+    assert_eq!(fake.count(), 1);
+
+    let with = start(&sessions, "octo/harbor").await;
+    assert_eq!(start(&sessions, "octo/harbor").await, with);
+    let again = try_start(&sessions, "octo/harbor", false).await.unwrap();
+    assert_eq!(again.id, with);
+
+    let never = sessions_with(&fake, &RULES.replace("{ image", "{ mode: never, image"));
+    let refused = try_start(&never, "octo/plain", true).await;
+    assert!(matches!(refused, Err(Error::DockerNotAllowed(_))));
+    assert_eq!(start(&never, "octo/harbor").await, with);
 }
 
 #[tokio::test]
@@ -174,12 +223,14 @@ async fn status_does_not_promise_an_engine_that_will_not_come() {
     fake.drop_set(&engine_name(&id));
 
     // berth was started again, with settings that have no Docker any more.
-    let without = sessions_with(&fake, "");
-    without.check_engines().await.unwrap();
-    assert!(fake.set(&engine_name(&id)).is_none());
-    let docker = without.status(&id).await.unwrap().docker.unwrap();
-    let message = docker.message.unwrap();
-    assert!(message.contains("no longer"), "{message}");
+    for settings in ["", &RULES.replace("{ image", "{ mode: never, image")] {
+        let without = sessions_with(&fake, settings);
+        without.check_engines().await.unwrap();
+        assert!(fake.set(&engine_name(&id)).is_none());
+        let docker = without.status(&id).await.unwrap().docker.unwrap();
+        let message = docker.message.unwrap();
+        assert!(message.contains("no longer"), "{message}");
+    }
 
     let mut set = fake.set(&id).unwrap();
     set["metadata"]["deletionTimestamp"] = "2026-01-01T00:00:00Z".into();
