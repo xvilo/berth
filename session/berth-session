@@ -417,7 +417,7 @@ watch_single() {
 
 # What is on it in the end, in plain text.
 screen() {
-    LC_ALL=C sed 's/\x1b\[[0-9;?<>=]*[A-Za-z]/ /g; s/\x1b\][^\x07\x1b]*\(\x07\|\x1b\\\)/ /g; s/[^ -~]/ /g' "$run_dir/screen" |
+    LC_ALL=C sed 's/\x1b\[[0-9;?<>=]*[A-Za-z]/ /g; s/\x1b\][^\x07\x1b]*\(\x07\|\x1b\\\)/ /g; s/\x1b[(]\?[0-9A-Z=>]/ /g; s/[^ -~]/ /g' "$run_dir/screen" |
         tr -s ' \n' ' ' | tail -c 500
 }
 
@@ -442,8 +442,9 @@ serve() {
     [ -e "$HOME/.claude/child-logs" ] || { mkdir -p "$HOME/.claude" && : >"$HOME/.claude/child-logs"; }
     if [ "$remote_control" = single ]; then
         serve_single --continue
-        # It ends right away when there is no conversation yet.
-        if [ ! -f "$run_dir/began" ]; then serve_single; fi
+        if nothing_to_continue; then serve_single; fi
+        [ -f "$run_dir/began" ] ||
+            say "Claude Code stopped before it connected. Its screen says: $(screen)"
         return
     fi
     # shellcheck disable=SC2016
@@ -453,6 +454,16 @@ serve() {
         </dev/null 2>&1 3> >(watch_log) | show &
     wait $! || true
     rm -f "$run_dir/pid"
+}
+
+# It ends right away when there is no conversation yet. It also ends early when it
+# was killed, and a new conversation would then take the place of the old one. The
+# second check is for when it says this in another way one day; it can't be the only
+# one, because not every transcript can be continued.
+nothing_to_continue() {
+    [ ! -f "$run_dir/began" ] || return 1
+    [[ $(screen) != *"No conversation found to continue"* ]] || return 0
+    ! compgen -G "$HOME/.claude/projects/*/*.jsonl" >/dev/null
 }
 
 # Claude Code as in a terminal, with Remote Control on. It wants a real one, with

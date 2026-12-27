@@ -74,8 +74,14 @@ case "$1" in
         ;;
     --continue | --remote-control)
         echo "a screen" $'\033[1mthat asks\033[0m'
+        [ ! -e "$FAKE/broken" ] || { cat "$FAKE/broken"; exit 1; }
         [ -t 0 ] && [ -t 1 ] || exit 2
-        [ "$1" = --remote-control ] || [ -e "$FAKE/conversation" ] || exit 1
+        if [ "$1" = --continue ] && [ ! -e "$FAKE/conversation" ]; then
+            # With codes around it, as the real one, and as it leaves the terminal.
+            printf '\0337\033[r\0338\033[38;5;211m%s\033[39m\r\n\033[?25h\033(B\017\033[0m\0337\0338' \
+                "$(cat "$FAKE/nothing" 2>/dev/null || echo No conversation found to continue)"
+            exit 1
+        fi
         while [ "$1" != --debug-file ]; do shift; done
         said() { echo "2026-12-27T10:20:10.758Z [DEBUG] $1" >>/dev/fd/3; }
         trap 'sleep 0.3; echo "signed off" >>"$FAKE/calls"; exit 0' TERM
@@ -84,6 +90,7 @@ case "$1" in
             cat "$FAKE/refusal" >>/dev/fd/3
         else
             touch "$FAKE/conversation"
+            mkdir -p "$HOME/.claude/projects/harbor" && touch "$HOME/.claude/projects/harbor/1.jsonl"
             said "[remote-bridge] Created session cse_abc123"
             said "[bridge:repl] handleStateChange state=ready detail=\"undefined\""
             said "[bridge:repl] handleStateChange state=connected detail=\"undefined\""
@@ -703,6 +710,7 @@ check "it doesn't accept to skip permissions when that isn't set" \
     not grep -q skipDangerousModePermissionPrompt "$dir/calls"
 check "the log has the link" logged "berth: connected: https://claude.ai/code/session_abc123" 1
 check "and not the screen" logged "a screen" 0
+check "nor that there was nothing to continue yet" logged "stopped before it connected" 0
 at "[bridge:repl] handleStateChange state=reconnecting" >"$dir/more"
 sleep 0.4
 check "it leaves a lost connection to Claude Code" state_is connected
@@ -718,6 +726,61 @@ eventually state_is connected
 kill $session
 check "it stops when asked to" eventually ended $session
 check "and signs off" grep -q "signed off" "$dir/calls"
+
+setup single-broken
+login
+printf "\033[31merror: option '--permission-mode <mode>' argument 'x' is invalid.\033[0m\r\n" >"$dir/broken"
+launch="exec" single "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+check "a single session that ends when it starts says why in the log, in plain text" \
+    eventually grep -q "stopped before it connected.* error: option '--permission-mode <mode>' argument 'x' is invalid. *$" "$dir/log"
+check "without what it says when there is nothing to continue" logged "No conversation" 0
+rm "$dir/broken"
+check "it soon tries again" eventually state_is connected
+kill $session
+eventually ended $session
+
+setup single-killed
+login
+touch "$dir/conversation" "$dir/broken"
+mkdir -p "$dir/home/.claude/projects/harbor" && touch "$dir/home/.claude/projects/harbor/1.jsonl"
+launch="exec" single "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+check "a single session that was killed when it started tries again" eventually begins 3
+rm "$dir/broken"
+eventually state_is connected
+check "and never leaves its conversation for a new one" not grep -q "^claude --remote-control" "$dir/calls"
+kill $session
+eventually ended $session
+
+setup single-other
+login
+mkdir -p "$dir/home/.claude/projects/harbor" && touch "$dir/home/.claude/projects/harbor/1.jsonl"
+launch="exec" single "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+check "a transcript that can't be continued doesn't keep a single session from starting" eventually state_is connected
+kill $session
+eventually ended $session
+
+setup single-reworded
+login
+echo "Nothing here" >"$dir/nothing"
+launch="exec" single "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+check "nor does another way to say that there is nothing to continue" eventually state_is connected
+kill $session
+eventually ended $session
+
+setup single-stopped
+login
+: >"$dir/refusal"
+launch="exec" single "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+eventually grep -q "^claude --remote-control" "$dir/calls"
+sleep 0.3
+kill $session
+check "a single session stops while it starts" eventually ended $session
+check "which is no reason to log its screen" logged "stopped before it connected" 0
 
 setup single-lost
 login

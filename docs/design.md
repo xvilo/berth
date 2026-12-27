@@ -63,9 +63,9 @@ the 403. `claude --remote-control` sends it when it connects to its session.
   supervisor of Claude Code's own, which usually stops it after about an hour without work.
   Then it is gone from the app, and nobody can wake it from there. In the
   foreground it stops, starts and signs off as the server does.
-- **`script` gives it a terminal,** with input that never comes. Its screen isn't
-  logged. What `berth-session` knows comes from the debug log: the session, whether
-  it is connected, and why not.
+- **`script` gives it a terminal,** with input that never comes. Its screen is
+  only logged when it ends before it connects. What `berth-session` knows comes from
+  the debug log: the session, whether it is connected, and why not.
 - **Nobody can answer a question on that screen.** The known ones are answered: MCP
   servers of the repository, which the server starts without asking too, and
   `bypassPermissions`, which somebody chose in berth's settings. With any other, it
@@ -74,7 +74,11 @@ the 403. `claude --remote-control` sends it when it connects to its session.
 - **`--continue` brings it back** after a restart, with the same link. It takes the
   last conversation in the checkout, also after `/clear`. So `berth-session login`
   runs in another directory. Before the first message there is nothing to continue,
-  and a restart gives a new link.
+  and a restart gives a new link. Only then does it start without: when Claude Code
+  says so, or when there is no transcript at all. After any other early end, such as
+  when it was killed, it tries `--continue` again.
+- **When it ends before it connects,** as with a setting that it doesn't accept, the
+  log has the text on the screen, and it is tried again as usual.
 - **When Claude Code gives up on the connection,** it gets two minutes to come back,
   as Claude may be at work, and then starts again.
 
