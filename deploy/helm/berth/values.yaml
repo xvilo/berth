@@ -21,6 +21,31 @@ allowedRepos: []
 
 maxSessions: 5
 
+# The session where you ask for the others. It is in the Claude app once you have
+# signed in, has berth's tools, and no repository or git login. From "session"
+# below it takes the image, remoteControl, env, nodeSelector and storage class, and
+# nothing else.
+main:
+  enabled: true
+  # default, acceptEdits, plan, auto, dontAsk or bypassPermissions.
+  permissionMode: default
+  # Its conversations, and Claude Code itself. Stays after helm uninstall.
+  volume:
+    size: 10Gi
+    storageClass: "" # that of session.volume
+  env: {} # besides session.env
+  envFromSecrets: []
+  # Claude Code's own settings, as in session.claudeSettings. No secrets.
+  claudeSettings: {}
+  # permissions: # starts sessions without asking you first
+  #   allow: [mcp__berth__start_session]
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
+    limits:
+      memory: 4Gi
+
 session:
   image:
     repository: ghcr.io/xvilo/berth-session
@@ -142,7 +167,7 @@ rules: []
 #   skills: { repos: [{ repo: my-org/skills }] } # besides those of all sessions
 #   claudeSettings: { model: opus } # on top of those of all sessions
 
-# The volume with the Claude login, shared by all sessions. It needs
+# The volume with the Claude login, shared by all sessions and the main one. It needs
 # ReadWriteMany unless all sessions run on one node.
 login:
   existingClaim: ""
@@ -162,10 +187,10 @@ networkPolicy:
   blockedCidrsV6:
     - fc00::/7
     - fe80::/10
-  # Extra egress rules for sessions, as in a NetworkPolicy.
+  # Extra egress rules for sessions and the main one, as in a NetworkPolicy.
   extraEgress: []
   # Who may reach berth, as NetworkPolicy peers. Empty lets anyone who has the
-  # token.
+  # token. The main session always may.
   allowFrom: []
   # The same for the metrics port, which has no token.
   allowMetricsFrom: []

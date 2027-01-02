@@ -6,7 +6,7 @@ when a Claude Code agent asks for one over MCP.
 ## How it works
 
 ```
-phone ─ claude.ai ─ your Claude Code
+phone ─ claude.ai ─ main session
                          │ MCP over HTTP, bearer token
                          ▼
                     berth (Rust) ── Kubernetes API
@@ -87,6 +87,25 @@ mode. Whether claude.ai accepts it is known from one organization with trusted
 devices, where the same command worked by hand.
 
 **Config** (Helm values → config file): allowed repos (globs, empty = none), max sessions (5), image, volume size, resources, permission mode (`default`). Docker on request. Per-repo rules can override image, Docker, env, `envFrom` secrets, resources and token secret. The last one matters because a fine-grained token covers one owner, so `acme-labs` needs its own.
+
+## The main session
+
+A StatefulSet in the chart, with the session image. `berth-session` skips git when
+`BERTH_MAIN_MCP` is set, and adds berth to Claude Code's MCP servers.
+
+- **From the chart, not from berth.** It has to follow upgrades and changed
+  settings. berth has no right to change a StatefulSet, and doesn't need it now. The
+  price is that it has no skills: how those reach a pod is in berth.
+- **Not one of berth's sessions.** It has other labels, so it can't be stopped with
+  the tools it uses itself, and doesn't take a place of `maxSessions`.
+- **No readiness probe.** It waits for a person to sign in. `helm --wait` and Flux
+  would call the install failed after some minutes, and might undo it. It is also the
+  first to use the login volume, which so binds during the install.
+- **The same login** as the sessions, so there is one sign-in.
+- **The token is in its environment.** Claude Code fills in `${BERTH_TOKEN}` when it
+  connects, and its config only has that name.
+- **It waits a minute for berth** before it connects, since both start together after
+  an upgrade or a reboot.
 
 ## Git hosts
 
@@ -229,7 +248,7 @@ both ways and a new engine pod.
 
 ## Security
 
-- The main agent holds only the berth token, with no Kubernetes rights. It chooses repo and branch, and whether there is a Docker engine if the settings allow one, never pod specs
+- The main session holds the berth token and the shared Claude login, with no git token or Kubernetes rights. It chooses repo and branch, and whether there is a Docker engine if the settings allow one, never pod specs
 - berth gets a Role in its own namespace: StatefulSets, pods, logs, exec (for the unpushed-work check). No right to read Secrets, though it can start pods that mount them. With a GitHub App it can also create and overwrite them, and holds the App's key
 - Docker engine pods: root in their own user namespace only, no service account token, the same NetworkPolicy. They have `NET_ADMIN` in their own network, which Docker needs, so that policy only holds with a network plugin that doesn't let a pod use another address
 - Session pods: non-root, no service account token, and a NetworkPolicy allowing DNS and internet but no LAN or cluster addresses, with a configurable exception list

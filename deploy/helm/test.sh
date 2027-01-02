@@ -118,6 +118,40 @@ check_json "sessions and their engines have the same limited way out" "$docker" 
 check_json "Docker takes no more rights in the cluster" "$docker$off" \
     'map(select(.kind == "Role").rules) | length == 2 and .[0] == .[1]'
 
+main=$(render_json -f ci/main-values.yaml) || exit
+no_main=$(render_json -f ci/main-values.yaml --set main.enabled=false) || exit
+set='map(select(.kind == "StatefulSet"))[0]'
+pod="$set.spec.template.spec"
+env_is() { check_json "$1" "$main" "$pod.containers[0].env | map(select(.name == \"$2\").value) == [$3]"; }
+check_json "there is a main session by default" "$off" "$set.metadata.name == \"berth-main\""
+check_json "it runs the image of the sessions" "$off" \
+    "$pod.containers[0].image == \"ghcr.io/xvilo/berth-session:$(yq .appVersion Chart.yaml)\""
+check_json "with the login of the sessions" "$off" "$pod.volumes | any(.persistentVolumeClaim.claimName == \"berth-login\")"
+check_json "an install doesn't wait until somebody signed in" "$off" "$pod.containers[0] | has(\"readinessProbe\") | not"
+check_json "it has no way into the Kubernetes API" "$off" "$pod.automountServiceAccountToken == false"
+check_json "berth doesn't take it for one of its sessions" "$off" \
+    "$set.spec.template.metadata.labels | .[\"app.kubernetes.io/name\"] == \"berth-main\" and (has(\"app.kubernetes.io/managed-by\") | not)"
+env_is "it knows where berth is" BERTH_MAIN_MCP '"http://berth.berth.svc:8080/mcp"'
+env_is "its variables go before those of sessions" TZ '"Europe/Paris"'
+env_is "which it has too" LANG '"C.UTF-8"'
+env_is "it connects the way sessions do" BERTH_REMOTE_CONTROL '"single"'
+env_is "it has a permission mode of its own" BERTH_PERMISSION_MODE '"auto"'
+env_is "Kubernetes fills in nothing in its settings" BERTH_CLAUDE_SETTINGS \
+    '"{\"env\":{\"AT\":\"$$(HOME)\"},\"model\":\"opus\"}"'
+check_json "it uses the storage class of sessions" "$main" \
+    'map(select(.kind == "PersistentVolumeClaim" and .metadata.name == "berth-main"))[0].spec.storageClassName == "fast"'
+check_json "it reaches berth, and otherwise what sessions do" "$main" \
+    'map(select(.kind == "NetworkPolicy")) | (map(select(.metadata.name == "berth-sessions"))[0].spec.egress) as $sessions
+        | map(select(.metadata.name == "berth-main"))[0].spec.egress
+        | .[:-1] == $sessions and .[-1].to[0].podSelector.matchLabels["app.kubernetes.io/name"] == "berth"'
+check_json "berth lets it in when not everybody may" "$main" \
+    "$(rule 8080) | .from | length == 2 and .[1].podSelector.matchLabels[\"app.kubernetes.io/name\"] == \"berth-main\""
+check_json "it takes no more rights in the cluster" "$main$no_main" \
+    'map(select(.kind == "Role").rules) | length == 2 and .[0] == .[1]'
+check_json "it can be left out" "$no_main" 'tostring | contains("berth-main") | not'
+check "values from before there was one still work" render -f ci/test-values.yaml --set main=null
+check "a variable of berth's own is an error" not render -f ci/test-values.yaml --set main.env.BERTH_TOKEN=a
+
 skills=$(render_json -f ci/skills-values.yaml) || exit
 says "no skills unless asked, which an older berth wouldn't know" "$off" null .session.skills
 says "plugins reach berth's config" "$skills" document-skills '.session.skills.plugins[0].install[0]'

@@ -4,14 +4,15 @@ Claude Code sessions on your own Kubernetes cluster, one pod per git
 repository, started by asking for one. Repositories can be on GitHub, GitHub
 Enterprise, GitLab.com and [GitLab of your own](#gitlab-and-github-enterprise).
 
-You tell a Claude Code session "start a session for my-user/app". It asks
-berth, over MCP. berth starts a pod that clones the repository, is logged in where
-it is hosted, and connects with [Remote Control](https://code.claude.com/docs/en/remote-control).
+You install berth and sign in once. A session called `main` is then in your Claude
+app. You tell it "start a session for my-user/app", and it asks berth, over MCP.
+berth starts a pod that clones the repository, is logged in where it is hosted, and
+connects with [Remote Control](https://code.claude.com/docs/en/remote-control).
 A moment later the new session is in your Claude app and on
 [claude.ai/code](https://claude.ai/code).
 
 ```
-Claude app ── claude.ai ── your Claude Code
+Claude app ── claude.ai ── main session
                                │ MCP
                                ▼
                              berth ── Kubernetes API
@@ -63,32 +64,23 @@ session:
     userEmail: me@example.com
 ```
 
-Leave out `--wait` if your storage class binds volumes on first use: the login
-volume stays pending until the first session.
-
 The GitHub token is best a fine-grained one with read and write access to
 contents, pull requests, issues and workflows of just those repositories. Every
 session gets this same token. If you'd rather give each session its own, use a
 GitHub App.
 
-Then tell your Claude Code about it:
-
-```sh
-claude mcp add --scope user --transport http berth \
-  http://berth.berth.svc:8080/mcp --header "Authorization: Bearer <token>"
-```
-
 ### Sign in to Claude, once
 
-Remote Control needs a full claude.ai login; API keys and `claude setup-token`
-don't work. The first session waits in `waiting_for_login` until you run:
-
 ```sh
-kubectl -n berth exec -it <session>-0 -- claude auth login
+kubectl -n berth exec -it berth-main-0 -- claude auth login
 ```
 
-All sessions use that login. When it expires after some weeks, do it again in
-any session's pod.
+`main` then shows up in your Claude app. Ask it for a session. If it doesn't show
+up, `kubectl -n berth logs berth-main-0` says why.
+
+Remote Control needs a full claude.ai login; API keys and `claude setup-token`
+don't work. All sessions use this one. When it expires after some weeks, do it
+again.
 
 **Trusted devices.** An organization, or your own account, can
 [require trusted devices](https://code.claude.com/docs/en/remote-control#trusted-devices)
@@ -100,10 +92,10 @@ session:
   remoteControl: single # or in a rule, for some repositories
 ```
 
-and a sign-in with this, in the pod of any session:
+and a sign-in with this, in the pod of `main` or any session:
 
 ```sh
-kubectl -n berth exec -it <session>-0 -- berth-session login
+kubectl -n berth exec -it berth-main-0 -- berth-session login
 ```
 
 That opens Claude Code's own `/login`, which makes the pod a trusted device;
@@ -125,6 +117,38 @@ starts a session. The differences:
 Sessions that already run stay as they are; stop them and start them again. An image
 of your own needs a `berth-session` base image from the same version as berth, or
 later.
+
+### The main session
+
+`main` has berth's tools, and no repository or git login. It isn't one of
+berth's sessions: it doesn't count for `maxSessions`, and the tools don't list or
+stop it. Its conversations are on a volume of its own, which stays after
+`helm uninstall`.
+
+```yaml
+main:
+  permissionMode: default
+  claudeSettings: # its own; session.claudeSettings is for the others
+    permissions:
+      allow: [mcp__berth__start_session] # starts sessions without asking you first
+```
+
+It takes the image, `remoteControl`, `env`, `nodeSelector` and storage class from
+`session`, and follows `networkPolicy.extraEgress`. Skills and rules don't apply to
+it. Changing its settings, or upgrading berth, restarts it.
+
+To use a Claude Code of your own in the cluster instead, or as well, tell it about
+berth. `main.enabled: false` leaves `main` out; then sign in in the pod of the
+first session, and don't use `helm install --wait` if your storage class binds
+volumes on first use.
+
+```sh
+claude mcp add --scope user --transport http berth \
+  http://berth.berth.svc:8080/mcp --header "Authorization: Bearer <token>"
+```
+
+**Upgrading from before 0.7.0:** you get a `main` too, unless you set
+`main.enabled: false` or use `--reuse-values`. It uses the login that is there.
 
 ### A GitHub App instead of a token
 
@@ -476,6 +500,11 @@ chart's NetworkPolicy keeps session pods from it, and
 - Whoever has berth's token can start sessions for allowed repositories, and
   read and remove sessions. They can give a session a [Docker](#docker) engine,
   unless `session.docker.mode` is `never`, but not choose what else is in a pod.
+- The main session has that token, so whoever can use it in your Claude app can do
+  the same. It has no git token or Kubernetes credentials, and its NetworkPolicy is
+  that of sessions, plus berth. Sessions can't reach berth, but code in one can read
+  the Claude login they share, and with it get at anything on that account, `main`
+  included.
 - **A session trusts its repository.** Nobody is there to answer Claude Code's
   trust question, so berth answers it: the repository's own hooks and settings
   apply. Code in a session can read your Claude login and the session's git
@@ -511,7 +540,8 @@ advance, aren't documented by Anthropic. Both work with Claude Code 2.1.358;
 a later version may change that. All of it is in
 [`session/berth-session`](session/berth-session).
 
-`helm uninstall` leaves running sessions and the login volume in place.
+`helm uninstall` leaves running sessions, the login volume and the volume of `main`
+in place.
 
 ## Development
 

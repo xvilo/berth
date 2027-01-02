@@ -10,8 +10,17 @@ run_dir=${BERTH_RUN_DIR:-/tmp/berth}
 retry=${BERTH_RETRY_SECONDS:-10}
 refused_retry=${BERTH_REFUSED_RETRY_SECONDS:-300}
 connect_time=${BERTH_CONNECT_SECONDS:-120}
-name=${BERTH_REPO##*/}
-checkout="$HOME/src/$name"
+main_mcp=${BERTH_MAIN_MCP:-}
+if [ -n "$main_mcp" ]; then
+    # The main session, where you ask berth for the others. It has no repository.
+    name=main
+    checkout="$HOME/main"
+    spawn=same-dir
+else
+    name=${BERTH_REPO##*/}
+    checkout="$HOME/src/$name"
+    spawn=worktree
+fi
 login_dir="$HOME/.berth/login"
 ports=
 remote_control=${BERTH_REMOTE_CONTROL:-server}
@@ -121,6 +130,27 @@ adopt_account() {
     edit_config --argjson account "$account" '
         if (.oauthAccount // {} | {accountUuid, organizationUuid}) == $account then .
         else .oauthAccount = $account end'
+}
+
+# Claude Code fills in the variable when it connects, so the token isn't in the file.
+add_berth() {
+    # shellcheck disable=SC2016
+    edit_config --arg url "$main_mcp" \
+        '.mcpServers.berth = {type: "http", url: $url, headers: {Authorization: "Bearer ${BERTH_TOKEN}"}}'
+}
+
+# Both often start together, and a conversation that begins without berth may not
+# get its tools later. Not for long: it is of use without berth too.
+wait_for_berth() {
+    local until=$((SECONDS + ${BERTH_MAIN_WAIT_SECONDS:-60}))
+    until curl -fsS -m 2 -o /dev/null "${main_mcp%/mcp}/healthz" 2>/dev/null; do
+        if [ "$SECONDS" -ge "$until" ]; then
+            say "berth doesn't answer at $main_mcp, starting without it"
+            return
+        fi
+        sleep 1 &
+        wait $!
+    done
 }
 
 # Adds to Claude Code's user settings. The file may have more in it, from Claude
@@ -449,7 +479,7 @@ serve() {
     fi
     # shellcheck disable=SC2016
     bash -c 'echo $$ >"$0"; exec claude "$@"' "$run_dir/pid" \
-        remote-control --name "$title" --spawn worktree \
+        remote-control --name "$title" --spawn "$spawn" \
         --permission-mode "$BERTH_PERMISSION_MODE" --debug-file /dev/fd/3 \
         </dev/null 2>&1 3> >(watch_log) | show &
     wait $! || true
@@ -515,11 +545,16 @@ run() {
         ports=$!
     fi
 
-    set_up_git
-    set_up_glab
-    clone
+    if [ -n "$main_mcp" ]; then
+        mkdir -p "$checkout"
+    else
+        set_up_git
+        set_up_glab
+        clone
+    fi
     install_claude
     answer_prompts
+    [ -z "$main_mcp" ] || add_berth
     if [ -n "${BERTH_CLAUDE_SETTINGS:-}" ]; then
         add_settings
         check_settings &
@@ -537,6 +572,7 @@ run() {
         wait_for_login
         set_state starting
         adopt_account
+        [ -z "$main_mcp" ] || wait_for_berth
         serve
         if [ -f "$run_dir/problem" ]; then
             rm -f "$run_dir/link"
@@ -562,7 +598,7 @@ login() {
 
 # One line for each place that holds work that isn't pushed.
 unsaved() {
-    [ -d "$checkout" ] || return 0
+    [ -z "$main_mcp" ] && [ -d "$checkout" ] || return 0
     local trees tree said changes unread commits stashes
     # Each step fails the whole check: "couldn't tell" must not read as "clean".
     trees=$(git -C "$checkout" worktree list --porcelain | sed -n 's/^worktree //p') || return
