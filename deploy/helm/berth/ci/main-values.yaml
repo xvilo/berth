@@ -1,0 +1,20 @@
+auth:
+  existingSecret: berth-auth
+allowedRepos: [my-user/*]
+main:
+  permissionMode: auto
+  env: { TZ: Europe/Paris }
+  envFromSecrets: [my-env]
+  claudeSettings: { model: opus, env: { AT: "$(HOME)" } }
+session:
+  remoteControl: single
+  github:
+    existingSecret: github
+  env: { TZ: UTC, LANG: C.UTF-8 }
+  volume: { storageClass: fast }
+  nodeSelector: { kubernetes.io/arch: amd64 }
+networkPolicy:
+  allowFrom:
+    - podSelector: { matchLabels: { app: agent } }
+  extraEgress:
+    - to: [{ ipBlock: { cidr: 10.1.2.3/32 } }]

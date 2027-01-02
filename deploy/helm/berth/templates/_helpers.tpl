@@ -22,6 +22,21 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- default (printf "%s-login" (include "berth.fullname" .)) .Values.login.existingClaim }}
 {{- end }}
 
+{{/* Not empty with a main session. Values from before there was one have none. */}}
+{{- define "berth.usesMain" -}}
+{{- if (default dict .Values.main).enabled }}yes{{ end }}
+{{- end }}
+
+{{- define "berth.mainSelectorLabels" -}}
+app.kubernetes.io/name: {{ .Chart.Name }}-main
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{- define "berth.mainLabels" -}}
+{{ omit (include "berth.labels" . | fromYaml) "app.kubernetes.io/name" | toYaml }}
+app.kubernetes.io/name: {{ .Chart.Name }}-main
+{{- end }}
+
 {{- define "berth.appKeyDir" -}}
 /etc/berth-github-app
 {{- end }}
@@ -203,4 +218,28 @@ gitHosts:
   {{- end }}
 {{- end }}
 rules: {{ toJson .Values.rules }}
+{{- end }}
+
+{{/* Where sessions can go: DNS, the internet, and what the values add. */}}
+{{- define "berth.egress" -}}
+- to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+  ports:
+    - { protocol: UDP, port: 53 }
+    - { protocol: TCP, port: 53 }
+- to:
+    - ipBlock:
+        cidr: 0.0.0.0/0
+        except: {{- toYaml .Values.networkPolicy.blockedCidrs | nindent 10 }}
+    - ipBlock:
+        cidr: ::/0
+        except: {{- toYaml .Values.networkPolicy.blockedCidrsV6 | nindent 10 }}
+{{- with .Values.networkPolicy.extraEgress }}
+{{- toYaml . | nindent 0 }}
+{{- end }}
 {{- end }}

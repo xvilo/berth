@@ -1,14 +1,30 @@
-berth is at http://{{ include "berth.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/mcp
+{{- $main := include "berth.usesMain" . -}}
+{{- $url := printf "http://%s.%s.svc:%v/mcp" (include "berth.fullname" .) .Release.Namespace .Values.service.port -}}
+{{- $pod := ternary (printf "%s-main-0" (include "berth.fullname" .)) "<session>-0" (eq $main "yes") -}}
+{{- if $main -}}
+Sign in to Claude once, for all sessions:
+
+  kubectl -n {{ .Release.Namespace }} exec -it {{ $pod }} -- claude auth login
+
+"main" then shows up in your Claude app and on claude.ai/code. Ask it for a session
+for one of your repositories. If it doesn't show up, this says why:
+
+  kubectl -n {{ .Release.Namespace }} logs {{ $pod }}
+
+Another Claude Code in the cluster can start sessions too, at {{ $url }}
+{{- else -}}
+berth is at {{ $url }}
 
 Add it to the Claude Code that should start sessions:
 
   claude mcp add --scope user --transport http berth \
-    http://{{ include "berth.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/mcp \
+    {{ $url }} \
     --header "Authorization: Bearer <token>"
 
 The first session waits for a Claude login. Sign in once, for all sessions:
 
-  kubectl -n {{ .Release.Namespace }} exec -it <session>-0 -- claude auth login
+  kubectl -n {{ .Release.Namespace }} exec -it {{ $pod }} -- claude auth login
+{{- end }}
 
 If your organization requires trusted devices for Remote Control, set
 session.remoteControl to single, and use this instead of "claude auth login":

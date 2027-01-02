@@ -833,6 +833,38 @@ check "it says what is on the screen, in plain text" grep -q "within 1 seconds.*
 kill $session
 check "a session that waits to try again stops when asked to" eventually ended $session
 
+setup main
+main() { run BERTH_REPO= BERTH_CLONE_URL= BERTH_MAIN_MCP=http://berth.test:8080/mcp BERTH_TOKEN=s3cret-berth "$@"; }
+main_state_is() { [ "$(main "$here/berth-session" status | jq -r .state)" = "$1" ]; }
+: >"$dir/install.sh"
+launch="exec" main "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+check "the main session waits for a login" eventually main_state_is waiting_for_login
+login
+check "and connects once there is one" eventually main_state_is connected
+check "under its own name, without worktrees" grep -q -- "remote-control --name main --spawn same-dir" "$dir/calls"
+check "in a directory of its own" test "$(cd "$dir/home/main" && pwd -P)" = "$(cat "$dir/cwd")"
+check "which is trusted" jq -e --arg d "$dir/home/main" '.projects[$d].hasTrustDialogAccepted' "$dir/home/.claude.json"
+check "it has berth's tools" jq -e '.mcpServers.berth == {type: "http", url: "http://berth.test:8080/mcp",
+    headers: {Authorization: "Bearer ${BERTH_TOKEN}"}}' "$dir/home/.claude.json"
+check "and keeps the token out of its files" not grep -rq s3cret-berth "$dir/home"
+check "it waited for berth" grep -q "healthz" "$dir/calls"
+check "it has no git login" not grep -q "^gh " "$dir/calls"
+check "and nothing to lose" test "$(main "$here/berth-session" status | jq -c .unsaved)" = "[]"
+kill $session
+check "it stops when asked to" eventually ended $session
+
+setup main-alone
+login
+touch "$dir/offline"
+launch="exec" main BERTH_MAIN_WAIT_SECONDS=1 BERTH_REMOTE_CONTROL=single "$here/berth-session" run >"$dir/log" 2>&1 &
+session=$!
+check "the main session starts without berth when that stays away" eventually main_state_is connected
+check "and says so" grep -q "berth doesn't answer at http://berth.test:8080/mcp" "$dir/log"
+check "it can be a single session" grep -q -- "^claude --remote-control main " "$dir/calls"
+kill $session
+eventually ended $session
+
 setup guard
 engine_with() { echo "$1" >"$dir/map"; run BERTH_UID_MAP="$dir/map" BERTH_DOCKER_DIR="$dir/d" "$here/berth-engine" run; }
 check "the engine refuses to be root on the node" not engine_with "0 0 4294967295"

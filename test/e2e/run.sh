@@ -13,6 +13,7 @@ finish() {
     if [ $code -ne 0 ]; then
         kubectl -n berth get pods,statefulsets,pvc || true
         kubectl -n berth logs deploy/berth --tail 30 || true
+        kubectl -n berth logs berth-main-0 --tail 30 || true
         local engines="-l app.kubernetes.io/name=berth-docker"
         kubectl -n berth describe pods $engines | tail -n 40 || true
         kubectl -n berth logs $engines --tail 40 || true
@@ -82,10 +83,15 @@ kubectl create namespace berth
 k create secret generic berth-auth --from-literal=token=e2e
 k create secret generic github --from-literal=token=unused
 k create secret generic gitlab --from-literal=token=glpat_e2e
-helm install berth deploy/helm/berth -n berth -f - <<V
+# With --wait, which has to work before anybody signed in. The main session is the
+# first to use the volumes, and kind's bind when a pod does.
+helm install berth deploy/helm/berth -n berth --wait --timeout 3m -f - <<V
 image: { repository: berth, tag: e2e }
 auth: { existingSecret: berth-auth }
 allowedRepos: [me/*, gitlab.test/group/**]
+main:
+  volume: { size: 100Mi }
+  resources: { requests: { memory: 32Mi } }
 session:
   image: { repository: berth-session, tag: e2e }
   github: { existingSecret: github }
@@ -108,13 +114,18 @@ rules:
 login: { accessMode: ReadWriteOnce, size: 10Mi }
 metrics: { enabled: true }
 V
-# Not helm --wait: kind's volumes bind when a pod first uses them, and the
-# first session is what uses the login volume.
 k rollout status deploy/berth --timeout 60s
 berth=$(k get svc berth -o jsonpath='{.spec.clusterIP}'):8080
 metrics=$(k get svc berth-metrics -o jsonpath='{.spec.clusterIP}'):9090
 eventually on_node curl -fsS "http://$berth/healthz"
 eventually metric_is berth_sessions_readable 1
+
+in_main() { k exec berth-main-0 -- bash -c "$1"; }
+main_is() { in_main "berth-session status" | jq -e ".state == \"$1\""; }
+
+step "the main session waits for the login"
+eventually main_is waiting_for_login
+[ "$(call list_sessions '{}' | jq '.structuredContent.sessions | length')" = 0 ] || fail "it counts as a session"
 
 step "a repository that isn't allowed is refused"
 [ "$(call start_session '{"repo":"other/x"}' | jq .isError)" = true ] || fail "was allowed"
@@ -129,6 +140,15 @@ eventually metric_is 'berth_sessions{state="waiting_for_login"}' 1
 in_pod 'echo "{\"claudeAiOauth\":{\"accountUuid\":\"a\",\"organizationUuid\":\"o\"}}" >/login/.credentials.json'
 eventually state_is connected
 k wait --for=condition=Ready "pod/$id-0" --timeout 30s
+
+step "that login is the main session's too, which can ask berth"
+eventually main_is connected
+answer=$(in_main 'jq -n "{jsonrpc: \"2.0\", id: 1, method: \"tools/call\", params: {name: \"list_sessions\", arguments: {}}}" |
+    curl -fsS -m 10 "$(jq -r .mcpServers.berth.url ~/.claude.json)" -H "Authorization: Bearer $BERTH_TOKEN" \
+        -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+        -H "MCP-Protocol-Version: 2025-06-18" -d @-') || fail "can't reach berth"
+grep -q me/app <<<"$answer" || fail "unexpected: $answer"
+in_main '! timeout 3 bash -c "</dev/tcp/10.96.0.1/443"' || fail "reaches the Kubernetes API"
 
 step "skills are there, and one without its token does no harm"
 in_pod 'grep -qxF "\$(HOME) costs \$\$5" ~/.claude/skills/cost/SKILL.md' || fail "not as it was written"
@@ -309,7 +329,7 @@ done
 step "a repository without the App gets no session"
 answer=$(call start_session '{"repo":"me/other"}')
 grep -q "not installed on me/other" <<<"$answer" || fail "unexpected: $answer"
-[ -z "$(k get statefulsets -o name)" ] || fail "left something behind"
+[ -z "$(k get statefulsets -l app.kubernetes.io/name=berth-session -o name)" ] || fail "left something behind"
 
 step "git and gh use the token of the session"
 answer=$(call start_session '{"repo":"me/app","access":"read"}')
